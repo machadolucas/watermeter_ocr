@@ -28,6 +28,9 @@ class Aligner:
         self.ref_img=None; self.ref_gray=None; self.mask=None
         self.kpR=None; self.descR=None
         self.orb=cv2.ORB_create(nfeatures=self.cfg.nfeatures)
+        self.pose=None      # reference px -> px of the tracked frame, after a camera move
+        self.last_H=None    # reference px -> px of the last aligned frame
+        self.golden=None
     def ensure_reference(self,img):
         if self.ref_img is not None: return True
         p=os.path.expanduser(self.cfg.reference_path)
@@ -42,6 +45,39 @@ class Aligner:
         self._build_mask(self.ref_img.shape[1], self.ref_img.shape[0])
         self.kpR,self.descR=self.orb.detectAndCompute(self.ref_gray,self.mask)
         return True
+    def track(self, frame, H, display):
+        """Follow a moved camera: match new frames against `frame` (raw, as the
+        camera sees the meter now) and warp them on to the reference with `H`
+        (reference px -> frame px). `display` is the reference rectangle
+        (x0, y0, x1, y1) whose contents change. `frame=None` goes back to the
+        reference photo itself."""
+        if self.golden is None:
+            if not self.ensure_reference(frame if frame is not None else np.zeros((1, 1, 3), np.uint8)):
+                return False
+            self.golden=(self.ref_img,self.ref_gray,self.mask,self.kpR,self.descR)
+        if frame is None:
+            self.ref_img,self.ref_gray,self.mask,self.kpR,self.descR=self.golden
+            self.pose=None
+            return True
+        gray=cv2.cvtColor(frame,cv2.COLOR_BGR2GRAY)
+        def poly(x0,y0,x1,y1):
+            p=np.float32([[x0,y0],[x1,y0],[x1,y1],[x0,y1]]).reshape(-1,1,2)
+            return np.round(cv2.perspectiveTransform(p,H)).astype(np.int32)
+        hR,wR=self.golden[0].shape[:2]
+        anchors=np.zeros(gray.shape,np.uint8)
+        for x,y,w,h in (self.cfg.anchor_rois if self.cfg.use_mask else []):
+            cv2.fillPoly(anchors,[poly(x*wR,y*hR,(x+w)*wR,(y+h)*hR)],255)
+        rest=np.full(gray.shape,255,np.uint8)
+        cv2.fillPoly(rest,[poly(*display)],0)
+        # The printed face may be out of view or washed out from here. Then
+        # anything that doesn't change will do: all but the display.
+        for mask in (anchors,rest):
+            kp,desc=self.orb.detectAndCompute(gray,mask)
+            if desc is not None and len(kp)>=2*max(self.cfg.min_matches,self.cfg.min_inliers):
+                self.ref_img,self.ref_gray,self.mask,self.kpR,self.descR=frame.copy(),gray,mask,kp,desc
+                self.pose=np.asarray(H,np.float64)
+                return True
+        return False
     def _build_mask(self,W,H):
         if not self.cfg.use_mask: self.mask=None; return
         m=np.zeros((H,W),dtype=np.uint8)
@@ -81,7 +117,13 @@ class Aligner:
         a,b=M[0,0],M[0,1]; scale=(a*a+b*b)**0.5; rot=math.degrees(math.atan2(b,a))
         if abs(scale-1.0)>self.cfg.max_scale_change or abs(rot)>self.cfg.max_rotation_deg:
             return img,None,False
-        aligned=cv2.warpAffine(img,M,(self.ref_img.shape[1],self.ref_img.shape[0]),flags=cv2.INTER_LINEAR)
+        back=np.linalg.inv(np.vstack([M,[0,0,1]]))      # tracked frame -> this frame
+        self.last_H=back if self.pose is None else back@self.pose
+        if self.pose is None:
+            aligned=cv2.warpAffine(img,M,(self.ref_img.shape[1],self.ref_img.shape[0]),flags=cv2.INTER_LINEAR)
+        else:
+            size=(self.golden[0].shape[1],self.golden[0].shape[0])
+            aligned=cv2.warpPerspective(img,self.last_H,size,flags=cv2.INTER_LINEAR|cv2.WARP_INVERSE_MAP)
         if self.cfg.write_debug_aligned:
             cv2.imwrite(os.path.expanduser("~/watermeter/aligned_last.jpg"), aligned)
         return aligned,M,True

@@ -1,6 +1,7 @@
 """The digital meter: one frame, one cycle, the service around it."""
 from __future__ import annotations
 
+import json
 import logging
 import math
 import os
@@ -16,8 +17,10 @@ from .corpus import FrameCorpus, ReadingStats
 from .digits import is_valid_digital_view, read_region_individual_digits
 from .gate import ReadingGate, StaleTracker, to_litres, validate_digital_reading
 from .glyphs import Layout
+from .locate import Locator
 from .overlay import draw_overlays_digital
 from .parsing import parse_digital_flow, parse_digital_total
+from .relocate import Relocator
 from .util import _in_window_local, ensure_dir, norm_to_abs, save_json
 from .view_phase import ViewPhase
 from .vision import apply_ocr_preprocess, read_region_per_digit
@@ -43,6 +46,7 @@ _NO_PHOTO = {
     "resolved": False,
     "jpeg": None,
     "brightness": None,
+    "raw_frame": None,
 }
 
 
@@ -91,7 +95,7 @@ def read_digital_frame(cfg, ocr, aligner, frame, log, tag="a1", layout=None):
     (total parsed), "align_failed", "wrong_view" or "parse_failed". `tag`
     prefixes the optional debug crops.
     """
-    state = dict(_NO_PHOTO, frame=frame, brightness=round(float(np.mean(frame)), 1))
+    state = dict(_NO_PHOTO, frame=frame, raw_frame=frame, brightness=round(float(np.mean(frame)), 1))
     if state["brightness"] < getattr(cfg, "esp32_min_brightness", 0.0):
         state["reason"] = "dark_frame"      # the flash was off; nothing to align
         return state
@@ -632,18 +636,36 @@ class DigitalService:
         self.stats = ReadingStats()
         self.health = CameraHealth(log, clock)
         self.layout = None
-        if cfg.digital_reader != "classic":
+        self.relocator = None
+        if cfg.digital_reader != "classic" or cfg.auto_locate:
             try:
                 self.layout = Layout.load(cfg.layout_path)
             except (OSError, ValueError, KeyError, TypeError) as e:
                 log.error("Geometric reader off, no usable layout: %s", e)
             else:
-                mqttc.flow_from_layout = bool(self.layout.glyphs["flow"])
+                if cfg.digital_reader != "classic":
+                    mqttc.flow_from_layout = bool(self.layout.glyphs["flow"])
+        if cfg.auto_locate and self.layout is not None and aligner is not None:
+            self.relocator = self._make_relocator()
         self.errors = 0
         self._clock_offset = wall() - clock()
         self._mode = None
         self._overlay_key = None
         self._overlay_at = None
+
+    def _make_relocator(self):
+        path = os.path.expanduser(self.cfg.align.reference_path)
+        golden = cv2.imread(path)
+        if golden is None or (golden.shape[1], golden.shape[0]) != tuple(self.layout.frame):
+            self.log.error("Self-alignment off: %s doesn't fit layout.json", path)
+            return None
+        return Relocator(Locator(golden, self.layout), self.aligner, self.layout,
+                         self.cfg.pose_dir, path, self.log, clock=self.clock,
+                         on_change=self._alignment_changed)
+
+    def _alignment_changed(self, state, detail):
+        self.mqttc.publish(f"{self.cfg.mqtt_main_topic}/alignment",
+                           json.dumps({"state": state, "detail": detail}), retain=True, qos=1)
 
     def interval(self):
         """Seconds between cycles right now."""
@@ -685,6 +707,10 @@ class DigitalService:
                                        sleep=self.sleep)
             handle_digital_result(self.cfg, self.mqttc, self.gate, self.stale, result, self.log,
                                   now=self.wall(), corpus=self.corpus)
+            if self.relocator is not None:
+                pose = self.relocator.after_cycle(result, self.gate)
+                if pose is not None and self.phase is not None and result.get("t_frame") is not None:
+                    self.phase.observe(result["t_frame"], numeric=True)
             self.errors = 0
         except Exception:
             self.errors += 1
@@ -701,7 +727,7 @@ class DigitalService:
         # A reading that waits for confirmation is worth the fast interval,
         # also during quiet hours. After an overrun leave a short pause: two
         # cycles back to back would photograph the same display twice.
-        if self.gate.pending:
+        if self.gate.pending or (self.relocator is not None and self.relocator.active):
             interval = min(interval, self.cfg.interval_sec)
         now = self.clock()
         next_start = max(started + interval, now + min(10.0, interval / 2.0))

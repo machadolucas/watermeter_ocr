@@ -196,6 +196,9 @@ class Config:
     # (wtm/glyphs.py, needs layout.json) runs beside it and differences are
     # logged. geometric: the geometric reader decides.
     digital_reader: str = "classic"
+    # Find the display again by itself after the camera moved (wtm/relocate.py).
+    auto_locate: bool = False
+    pose_dir: str = os.path.expanduser("~/watermeter/poses")
     layout_path: str = os.path.expanduser("~/watermeter/layout.json")
     # Raw frames of failed / rejected / corrected readings (FrameCorpus). 0 disables.
     corpus_dir: str = os.path.expanduser("~/watermeter/corpus")
@@ -358,6 +361,8 @@ def _build_config(raw)->Config:
         digital_save_ocr_crops = bool(dig.get("save_ocr_crops", False)),
         digital_cycle_budget_sec = float(dig.get("cycle_budget_sec", 45.0)),
         digital_reader = str(dig.get("reader", "classic")).lower(),
+        auto_locate = bool((raw.get("alignment", {}) or {}).get("auto_locate", False)),
+        pose_dir = os.path.expanduser(raw.get("paths", {}).get("pose_dir", "~/watermeter/poses")),
         layout_path = os.path.expanduser(raw.get("paths", {}).get("layout_path", "~/watermeter/layout.json")),
         digital_verify_changes = bool(dig.get("verify_changes", True)),
         corpus_dir = os.path.expanduser(raw.get("processing", {}).get("corpus_dir", "~/watermeter/corpus") or ""),
@@ -421,12 +426,12 @@ _CONFIG_SCHEMA = {
     "mqtt": dict.fromkeys(["host", "port", "username", "password", "topic", "client_id",
                            "ha_discovery_prefix", "availability_topic", "stale_after_sec"]),
     "paths": dict.fromkeys(["state_path", "ocr_bin", "log_path", "log_max_bytes",
-                            "log_backup_count", "layout_path"]),
+                            "log_backup_count", "layout_path", "pose_dir"]),
     "alignment": dict.fromkeys(["enabled", "reference_path", "use_mask", "anchor_rois",
                                 "nfeatures", "ratio_test", "min_matches", "ransac_thresh_px",
                                 "max_scale_change", "max_rotation_deg", "warp_mode",
                                 "write_debug_aligned", "min_inliers", "min_inlier_ratio",
-                                "max_translation_frac"]),
+                                "max_translation_frac", "auto_locate"]),
     "overlay": dict.fromkeys(["font_scale", "font_thickness", "outline_thickness",
                               "line_thickness", "publish_mqtt", "camera_topic", "camera_name",
                               "camera_unique_id", "jpeg_quality", "idle_interval_sec"]),
@@ -675,13 +680,13 @@ def _validate_raw(raw):
     c.num("mqtt.stale_after_sec", m.get("stale_after_sec"), lo=0)
 
     pa = sec("paths")
-    for k in ("state_path", "ocr_bin", "log_path", "layout_path"):
+    for k in ("state_path", "ocr_bin", "log_path", "layout_path", "pose_dir"):
         c.string(f"paths.{k}", pa.get(k))
     c.num("paths.log_max_bytes", pa.get("log_max_bytes"), lo=1, integer=True)
     c.num("paths.log_backup_count", pa.get("log_backup_count"), lo=0, integer=True)
 
     al = sec("alignment")
-    for k in ("enabled", "use_mask", "write_debug_aligned"):
+    for k in ("enabled", "use_mask", "write_debug_aligned", "auto_locate"):
         c.boolean(f"alignment.{k}", al.get(k))
     c.string("alignment.reference_path", al.get("reference_path"))
     anchors = al.get("anchor_rois")

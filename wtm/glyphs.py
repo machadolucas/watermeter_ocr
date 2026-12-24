@@ -103,7 +103,7 @@ def _darkness(smooth, glyphs: List[Glyph], shifts):
     """Grey samples for every glyph and shift → (cells, shifts, 9) mean grey."""
     pts = np.stack([_sample_points(g) for g in glyphs])                 # C,9,3,2
     all_pts = pts[:, None] + np.asarray(shifts, np.float32)[None, :, None, None, :]
-    flat = all_pts.reshape(-1, 1, 2)
+    flat = all_pts.reshape(-1, 27, 2)       # cv2.remap allows at most 32767 rows
     vals = cv2.remap(smooth, flat[..., 0], flat[..., 1], cv2.INTER_LINEAR,
                      borderMode=cv2.BORDER_REPLICATE)
     return vals.reshape(all_pts.shape[:4]).mean(axis=3)
@@ -143,13 +143,16 @@ def read_glyphs(img, glyphs: List[Glyph], shifts=_NEAR, min_margin=MIN_MARGIN,
         return []
     smooth = prepare(img) if smooth is None else smooth
     margins, contrast = _score(_darkness(smooth, glyphs, shifts))
+    size = np.hypot(*np.asarray(shifts, np.float32).T)
     out = []
     for c in range(len(glyphs)):
         s, d = np.unravel_index(int(np.argmax(margins[c])), margins[c].shape)
         m, k = float(margins[c, s, d]), float(contrast[c, s])
         ok = m >= min_margin and k >= MIN_CONTRAST
+        # Several shifts usually fit equally well; report the smallest.
+        near = np.where(margins[c, :, d] >= m - 0.05, size, np.inf).argmin()
         out.append(CellRead(_DIGITS[d] if ok else "", m, _DIGITS[d],
-                            float(shifts[s][0]), float(shifts[s][1]), k))
+                            float(shifts[near][0]), float(shifts[near][1]), k))
     return out
 
 

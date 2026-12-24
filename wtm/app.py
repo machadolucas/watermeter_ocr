@@ -13,12 +13,16 @@ import threading
 import time
 from datetime import datetime
 
+import cv2
+import numpy as np
 import requests
 
 from .align import Aligner
 from .config import ConfigError, load_config, runtime_config_problems
 from .digital import DigitalService
 from .gate import StaleTracker
+from .glyphs import Layout
+from .locate import Locator
 from .mechanical import _run_mechanical
 from .mqtt_client import MqttClient
 from .util import ensure_dir, load_state, save_json, setup_logging
@@ -152,6 +156,35 @@ def _raise_exit(signum, frame):
     raise SystemExit(0)
 
 
+def locate_image(cfg, path):
+    """--locate: show what self-alignment makes of one photo."""
+    img = cv2.imread(path)
+    golden = cv2.imread(os.path.expanduser(cfg.align.reference_path))
+    if img is None or golden is None:
+        print(f"error: cannot read {path if img is None else cfg.align.reference_path}", file=sys.stderr)
+        return 2
+    layout = Layout.load(cfg.layout_path)
+    t0 = time.monotonic()
+    pose = Locator(golden, layout).find(img, everywhere=True)
+    took = time.monotonic() - t0
+    if pose is None:
+        print(f"no display found ({took:.1f} s)")
+        return 1
+    print(f"{'found' if pose.good else 'NOT certain'}: {pose.text}  flow={pose.flow_m3h} m³/h  "
+          f"lowest margin {pose.margin:.2f}  boxes off by {pose.residual:.1f} px  ({took:.1f} s)")
+    for cells, group in ((pose.cells, layout.glyphs["total_int"] + layout.glyphs["total_frac"]),
+                         (pose.flow, layout.glyphs["flow"])):
+        for c, g in zip(cells, group):
+            box = np.float32([[g.x, g.y], [g.x + g.w, g.y], [g.x + g.w, g.y + g.h], [g.x, g.y + g.h]])
+            p = cv2.perspectiveTransform(box.reshape(-1, 1, 2), pose.H).astype(np.int32)
+            cv2.polylines(img, [p], True, (0, 220, 0) if c.char else (0, 0, 255), 1)
+            cv2.putText(img, c.char or "?", tuple(int(v) for v in p[0, 0] + (2, -4)), 0, 0.5,
+                        (0, 220, 0) if c.char else (0, 0, 255), 1)
+    cv2.imwrite(path + ".located.jpg", img)
+    print(f"wrote {path}.located.jpg")
+    return 0 if pose.good else 1
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", required=True)
@@ -167,6 +200,11 @@ def main(argv=None):
     parser.add_argument(
         "--check-config", action="store_true",
         help="Validate the config and exit (0 = OK, 78 = invalid). Touches nothing else.",
+    )
+    parser.add_argument(
+        "--locate", metavar="IMAGE",
+        help="Find the display on a raw photo with the golden reference and layout.json, print "
+             "the result and write IMAGE.located.jpg. Changes nothing else (0 = found, 1 = not).",
     )
     a = parser.parse_args(argv)
     # Validate before logging, MQTT or the network: a bad config is reported
@@ -194,6 +232,8 @@ def main(argv=None):
     if a.check_config:
         print(f"config OK: {a.config} ({cfg.meter_type})")
         sys.exit(0)
+    if a.locate:
+        sys.exit(locate_image(cfg, a.locate))
     ensure_dir(os.path.dirname(cfg.log_path))
     setup_logging(a.log or cfg.log_path, cfg.log_max_bytes, cfg.log_backup_count)
     log = logging.getLogger("watermeter")

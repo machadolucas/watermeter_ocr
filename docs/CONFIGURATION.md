@@ -85,9 +85,11 @@ The service exits 78 (EX_CONFIG) before logging, MQTT or any network access when
 | `mqtt.stale_after_sec` | `600` | Publish `offline` once no reading has been accepted for this long; `0` disables. |
 | `paths.log_max_bytes` | `10000000` | Rotate the log at this size. |
 | `paths.log_backup_count` | `5` | Rotated log files kept. |
+| `paths.pose_dir` | `~/watermeter/poses` | *(digital)* The last five camera positions found by self-alignment. |
 | `alignment.min_inliers` | `25` | Alignment quality gate: minimum RANSAC inliers (good frames show ≥ 91). |
 | `alignment.min_inlier_ratio` | `0.5` | ...minimum inliers / good matches (good frames ≥ 0.83). |
 | `alignment.max_translation_frac` | `0.10` | ...maximum shift as a fraction of frame width/height. |
+| `alignment.auto_locate` | `false` | *(digital)* Find the display again by itself after the camera moved. Needs `layout.json` and a reference photo of the same meter. See [Self-alignment](#self-alignment). |
 | `overlay.publish_mqtt` | `true` | Publish the debug overlay JPEG to MQTT as a camera entity. |
 | `overlay.camera_topic` | `{mqtt.topic}/debug/overlay` | Topic the overlay JPEG is published to. |
 | `overlay.font_scale`, `font_thickness`, `outline_thickness`, `line_thickness` | — | Overlay rendering. |
@@ -347,6 +349,23 @@ Home Assistant discovery payload for `water_flow_m3h` is published **only** when
 
 - **`water_flow_m3h`** reflects what the meter itself reports right now. No quantization from `1/dt`, no jitter from OCR noise. Use this for leak detectors, shower timers, and anything that needs sub-minute response.
 - **`water_rate_lpm`** is the delta from the previous total, same as mechanical. Slightly lagged, but matches historical data from before the meter swap. Keep it if your existing automations depend on it.
+
+## Self-alignment
+
+With `alignment.auto_locate: true` the camera may be moved, turned or re-seated; no configuration changes. The reference photo and `layout.json` describe the meter once, and only the transform between a photo and that reference is found again.
+
+- **Starts** when photos arrive but the display can't be aligned for 3 cycles, or can't be read for 5 minutes. Not for dark photos or an unreachable camera.
+- **Adopts** a new position after three photos, over at least two rotations of the display, that were each solved from scratch, agree on the place, and show totals that fit each other, the flow line and the held total. Until then the held total stands and nothing new is published.
+- **Remembers** the last five positions in `paths.pose_dir` and continues from the newest after a restart. A different `reference.jpg` makes them invalid.
+- **Reports** on `{mqtt.topic}/alignment` as JSON: `tracking`, `searching`, `checking`, `moved`, `lost`.
+- **Limits:** the whole number row must be in the picture, sharp, and free of glare. Tested up to 25° rotation, 30 % size change and some tilt, and upside down. A new physical meter doesn't fit the held total: use `--reset-total`.
+
+Setting it up once, with the camera in place and a good `reference.jpg`:
+
+```bash
+tools/build_layout.py --digits 000056.989 --flow-digits 00.000 --flow-boxes "x,y,w,h x,y,w,h ..."   # what the reference photo shows
+watermeter.py --config ~/watermeter/config.yaml --locate some-raw-photo.jpg                          # try it on any photo; changes nothing
+```
 
 ## Meter-swap procedure
 
