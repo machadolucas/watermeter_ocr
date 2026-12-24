@@ -61,16 +61,6 @@ if ! security find-identity -v -p codesigning ~/Library/Keychains/login.keychain
   exit 1
 fi
 
-# 1. Build Swift OCR helper. Unsigned/ad-hoc is fine here — bin/ocr is invoked
-#    as a subprocess and never opens a network connection, so it doesn't
-#    interact with TCC.
-if ! command -v swiftc >/dev/null; then
-  echo "Xcode Command Line Tools required. Installing..."
-  xcode-select --install || true
-fi
-echo "[watermeter] Building Swift OCR helper"
-swiftc -O "$REPO_DIR/ocr.swift" -o "$BUILD_TMP/ocr"
-
 # 2. Python environment. The same venv serves build and dev. Both locks are
 #    hash-checked: first install binary-only build tools, then install the
 #    complete target lock using those pinned tools for any source builds.
@@ -82,6 +72,25 @@ VENV_PYTHON="$VENV_DIR/bin/python3"
   -r "$REPO_DIR/requirements-build.lock"
 "$VENV_PYTHON" -m pip install -q --require-hashes --no-cache-dir --no-build-isolation \
   -r "$REPO_DIR/requirements.lock"
+
+# 2b. Apple Vision helper (bin/ocr). Only mechanical meters and the line /
+#     subdivision OCR modes use it; a per-digit digital config never does, so
+#     it isn't built unless the live config needs it or --with-vision is given.
+#     Ad-hoc signing is fine: it opens no network connections.
+VISION_CONFIG="$APP_ROOT/config.yaml"
+[ -f "$VISION_CONFIG" ] || VISION_CONFIG="$REPO_DIR/config.yaml"
+if [ "${1:-}" = "--with-vision" ] || ! (cd "$REPO_DIR" && "$VENV_PYTHON" -B -c \
+    'import sys, watermeter as w; sys.exit(w.needs_image_files(w.load_config(sys.argv[1])))' \
+    "$VISION_CONFIG"); then
+  if ! command -v swiftc >/dev/null; then
+    echo "Xcode Command Line Tools required. Installing..."
+    xcode-select --install || true
+  fi
+  echo "[watermeter] Building Swift OCR helper"
+  swiftc -O "$REPO_DIR/ocr.swift" -o "$BUILD_TMP/ocr"
+else
+  echo "[watermeter] The config doesn't use Apple Vision; skipping bin/ocr"
+fi
 
 # 3. Build the bundled binary. --onefile produces a single self-extracting
 #    Mach-O; --collect-all keeps PyInstaller's hook detection from missing

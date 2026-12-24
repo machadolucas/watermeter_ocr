@@ -457,7 +457,7 @@ def test_cycle_budget_stops_retries(monkeypatch):
     def fake_capture(cfg, session, log, stamp=None):
         t["now"] += 30.0           # every capture takes 30 s
         return None
-    monkeypatch.setattr("watermeter.capture_frame", fake_capture)
+    monkeypatch.setattr("wtm.digital.capture_frame", fake_capture)
     cfg = SimpleNamespace(digital_max_retries=4, retry_backoff_sec=0.0,
                           digital_retry_delay_sec=0.0, digital_cycle_budget_sec=45.0)
     calls = []

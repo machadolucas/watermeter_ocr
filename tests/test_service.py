@@ -21,6 +21,7 @@ import numpy as np
 import pytest
 import requests
 
+import wtm.digital
 import watermeter as W
 from watermeter import (CameraHealth, Config, DigitalService, MqttClient, ReadingGate,
                         ServiceLock, Watchdog, load_state, save_json)
@@ -121,8 +122,8 @@ def svc(tmp_path, monkeypatch):
         cells = list(s.display[:6] if len(rois) == 6 else s.display[6:])
         return "".join(cells), cells
 
-    monkeypatch.setattr(W, "capture_frame", capture)
-    monkeypatch.setattr(W, "read_region_individual_digits", read)
+    monkeypatch.setattr(wtm.digital, "capture_frame", capture)
+    monkeypatch.setattr(wtm.digital, "read_region_individual_digits", read)
     s = DigitalService(cfg, LOG, _Mqtt(), None, {"total": 69.954, "ts": now["wall"] - 20},
                        clock=lambda: now["mono"], wall=lambda: now["wall"], sleep=sleep)
     s.display, s.now, s.advance = "000069954", now, sleep
@@ -161,7 +162,7 @@ def test_lasting_fault_ends_the_process(svc):
 
 
 def test_failed_save_does_not_cost_the_reading(svc, monkeypatch, caplog):
-    monkeypatch.setattr(W, "save_json", MagicMock(side_effect=OSError(28, "full")))
+    monkeypatch.setattr(wtm.digital, "save_json", MagicMock(side_effect=OSError(28, "full")))
     svc.display = "000069955"
     with caplog.at_level(logging.WARNING):
         svc.run(1)

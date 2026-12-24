@@ -1,0 +1,306 @@
+"""Command line, process lifetime and the main loop."""
+from __future__ import annotations
+
+import argparse
+import faulthandler
+import fcntl
+import logging
+import math
+import os
+import signal
+import sys
+import threading
+import time
+from datetime import datetime
+
+import requests
+
+from .align import Aligner
+from .config import ConfigError, load_config, runtime_config_problems
+from .digital import DigitalService
+from .gate import StaleTracker
+from .mechanical import _run_mechanical
+from .mqtt_client import MqttClient
+from .util import ensure_dir, load_state, save_json, setup_logging
+from .vision import VisionOCR
+
+try:
+    from _build_info import VERSION     # written by install.sh, git commit of the build
+except ImportError:
+    VERSION = "dev"
+
+
+def reset_state(cfg, new_total, log=None):
+    """Overwrite state.json with a fresh starting total, preserving a timestamped
+    backup of the previous state. Used after a physical meter swap where the new
+    meter's counter reads below the old running total and would otherwise trip
+    the monotonic / big_jump_guard protections.
+
+    `new_total=None` stores "no total yet": the next readings that agree become
+    the baseline. Storing 0 for a meter that shows 57 m³ would make the gate
+    refuse every reading for a day, because 57 m³ can't have flowed since.
+
+    Returns (backup_path_or_None, new_state_dict). Raises ValueError on invalid input.
+    """
+    if new_total is not None:
+        if not math.isfinite(new_total):
+            raise ValueError(f"reset total must be finite, got {new_total!r}")
+        if new_total < 0:
+            raise ValueError(f"reset total must be >= 0, got {new_total!r}")
+
+    ensure_dir(os.path.dirname(cfg.state_path))
+
+    backup_path = None
+    if os.path.exists(cfg.state_path):
+        ts = datetime.now().strftime("%Y%m%dT%H%M%S")
+        backup_path = f"{cfg.state_path}.bak.{ts}"
+        # Atomic enough for our purposes — state.json is ~200 bytes.
+        with open(cfg.state_path, "rb") as src, open(backup_path, "wb") as dst:
+            dst.write(src.read())
+
+    new_state = {
+        "total": None if new_total is None else float(new_total),
+        "ts": None if new_total is None else time.time(),
+        "meter_type": cfg.meter_type,
+        "dial_histories": {},
+    }
+    save_json(cfg.state_path, new_state)
+    if os.path.exists(cfg.state_path + ".prev"):
+        os.unlink(cfg.state_path + ".prev")     # never fall back to the old meter
+
+    msg = (
+        f"Reset state.json: total={new_total} at ts={new_state['ts']}. "
+        f"Previous state backed up to {backup_path}." if backup_path
+        else f"Reset state.json: total={new_total} at ts={new_state['ts']}. "
+             f"No previous state to back up."
+    )
+    if log is not None:
+        log.info(msg)
+    print(msg, file=sys.stderr)
+    return backup_path, new_state
+
+EX_CONFIG = 78  # sysexits.h: configuration error
+
+EX_LOCKED = 75  # sysexits.h: try again later (another copy is running)
+
+EX_WATCHDOG = 70  # sysexits.h: internal error; launchd restarts the service
+
+
+class ServiceLock:
+    """One service per state file. Held until the process ends."""
+
+    def __init__(self, path):
+        self.path = path
+        self._f = None
+
+    def acquire(self, wait_sec=0.0, sleep=time.sleep):
+        """True when this process owns the lock. `wait_sec` covers a restart,
+        where the old process may still be switching the flash off."""
+        ensure_dir(os.path.dirname(self.path) or ".")
+        self._f = open(self.path, "a")
+        waited = 0.0
+        while True:
+            try:
+                fcntl.flock(self._f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return True
+            except OSError:
+                if waited >= wait_sec:
+                    self._f.close()
+                    self._f = None
+                    return False
+                sleep(0.5)
+                waited += 0.5
+
+
+class Watchdog(threading.Thread):
+    """Ends the process when the main loop stops finishing cycles.
+
+    MQTT runs in paho's own thread, so a hung main loop kept "online" and the
+    last total in Home Assistant for ever. launchd restarts the service.
+    """
+
+    def __init__(self, limit_sec, on_expire, clock=time.monotonic, poll_sec=10.0):
+        super().__init__(name="watchdog", daemon=True)
+        self.limit_sec = float(limit_sec)
+        self.on_expire = on_expire
+        self.clock = clock
+        self.poll_sec = poll_sec
+        self._last = clock()
+        self._halt = threading.Event()
+
+    def beat(self):
+        self._last = self.clock()
+
+    def expired(self):
+        return self.clock() - self._last > self.limit_sec
+
+    def run(self):
+        while not self._halt.wait(self.poll_sec):
+            if self.expired():
+                self.on_expire(self.clock() - self._last)
+                return
+
+    def stop(self):
+        self._halt.set()
+
+
+def _raise_exit(signum, frame):
+    """SIGTERM/SIGINT handler: unwind the main thread through every `finally`
+    (flash off, MQTT goodbye). A second signal must not interrupt that."""
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    raise SystemExit(0)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--config", required=True)
+    parser.add_argument("--log")
+    parser.add_argument(
+        "--reset-total", type=float, nargs="?", const=math.nan, default=None,
+        metavar="VALUE",
+        help="Forget the saved total and exit; the next readings that agree become the new "
+             "baseline. Use after a physical meter replacement. With VALUE, store that total "
+             "instead. Refuses while the service runs: stop it first, or its next reading "
+             "would undo the reset.",
+    )
+    parser.add_argument(
+        "--check-config", action="store_true",
+        help="Validate the config and exit (0 = OK, 78 = invalid). Touches nothing else.",
+    )
+    a = parser.parse_args(argv)
+    # Validate before logging, MQTT or the network: a bad config is reported
+    # with every problem at once and never half-starts the service.
+    try:
+        cfg = load_config(a.config)
+        # --reset-total only edits state.json; the loop requirements don't apply.
+        problems = runtime_config_problems(cfg) if a.reset_total is None else []
+        if problems:
+            raise ConfigError(a.config, problems)
+    except ConfigError as e:
+        print(f"error: {e}", file=sys.stderr)
+        if a.log and not a.check_config:
+            # launchd restarts us and nobody reads stderr; say it in the log too.
+            try:
+                setup_logging(a.log, 10_000_000, 5)
+                logging.getLogger("watermeter").error("Not starting: %s", e)
+            except OSError:
+                pass
+        sys.exit(EX_CONFIG)
+    except OSError as e:
+        print(f"error: cannot read config {a.config}: {e}", file=sys.stderr)
+        sys.exit(EX_CONFIG)
+    if a.check_config:
+        print(f"config OK: {a.config} ({cfg.meter_type})")
+        sys.exit(0)
+    ensure_dir(os.path.dirname(cfg.log_path))
+    setup_logging(a.log or cfg.log_path, cfg.log_max_bytes, cfg.log_backup_count)
+    log = logging.getLogger("watermeter")
+
+    lock = ServiceLock(os.path.join(os.path.dirname(cfg.state_path) or ".", "service.lock"))
+    if not lock.acquire(wait_sec=0.0 if a.reset_total is not None else 25.0):
+        msg = (f"another copy of the service holds {lock.path}"
+               + ("; stop it first (launchctl bootout), reset, then start it again"
+                  if a.reset_total is not None else ""))
+        print(f"error: {msg}", file=sys.stderr)
+        log.error("Not starting: %s", msg)
+        sys.exit(EX_LOCKED)
+
+    # Reset branch — runs before any network/MQTT/image processing setup.
+    if a.reset_total is not None:
+        try:
+            reset_state(cfg, None if math.isnan(a.reset_total) else a.reset_total, log)
+        except ValueError as e:
+            print(f"error: {e}", file=sys.stderr)
+            sys.exit(2)
+        sys.exit(0)
+
+    log.info("Starting watermeter %s (alignment)", VERSION)
+    if cfg.meter_type == "digital":
+        log.info(
+            "Digital config: total_int_roi=%s total_frac_roi=%s total_roi=%s "
+            "flow_roi=%s total_regex=%r flow_regex=%r "
+            "total_int_digit_count=%d total_frac_digit_count=%d flow_digit_count=%d "
+            "total_int_digits=%d total_frac_digits=%d flow_digits=%d "
+            "per_digit_inset=%.2f per_digit_auto_detect=%s "
+            "ocr_upscale_factor=%d save_ocr_crops=%s ocr_preprocess=%r "
+            "max_retries=%d retry_delay_sec=%.1f min_digits=%d",
+            bool(cfg.digital_total_int_roi), bool(cfg.digital_total_frac_roi),
+            bool(cfg.digital_total_roi), bool(cfg.digital_flow_roi),
+            cfg.digital_total_regex.pattern, cfg.digital_flow_regex.pattern,
+            cfg.digital_total_int_digit_count, cfg.digital_total_frac_digit_count,
+            cfg.digital_flow_digit_count,
+            len(cfg.digital_total_int_digits), len(cfg.digital_total_frac_digits),
+            len(cfg.digital_flow_digits),
+            cfg.digital_per_digit_inset, cfg.digital_per_digit_auto_detect,
+            cfg.digital_ocr_upscale_factor, cfg.digital_save_ocr_crops,
+            cfg.digital_ocr_preprocess,
+            cfg.digital_max_retries, cfg.digital_retry_delay_sec,
+            cfg.digital_min_digits,
+        )
+    state=load_state(cfg.state_path, log)
+    prev_total=state.get("total"); prev_ts=state.get("ts")
+
+    # State-schema guard: if the persisted state was produced by a different
+    # meter_type, the running totals aren't comparable (mechanical builds totals
+    # out of dial fractions; digital reads them directly). Discard prev_total so
+    # the first new reading becomes the baseline — the service keeps running
+    # rather than refusing to start, since we're under launchd and a crash loop
+    # is worse than a one-cycle unknown rate.
+    stored_meter_type = state.get("meter_type")
+    if stored_meter_type is not None and stored_meter_type != cfg.meter_type and prev_total is not None:
+        log.warning(
+            "state.json meter_type=%r != config meter_type=%r; discarding prev_total=%r "
+            "to avoid cross-contamination. The next reading becomes the new baseline.",
+            stored_meter_type, cfg.meter_type, prev_total,
+        )
+        prev_total = None
+        prev_ts = None
+        state["total"] = state["ts"] = None
+
+    # Restore dial reading histories from state
+    dial_histories = state.get("dial_histories", {})
+    for i, d in enumerate(cfg.dials):
+        dial_key = f"dial_{i}"
+        if dial_key in dial_histories:
+            d.reading_history = dial_histories[dial_key]
+            log.info(f"Restored {len(d.reading_history)} historical readings for {d.name}")
+    
+    # discovery() fires automatically from on_connect (see MqttClient._on_connect);
+    # no need to invoke it explicitly here or in the loop.
+    ocr=VisionOCR(cfg.ocr_bin); mqttc=MqttClient(cfg,log)
+    # Availability starts from freshness of the persisted reading, so a quick
+    # restart comes back "online" at once and a long-dead one stays "offline".
+    stale = StaleTracker(cfg.mqtt_stale_after_sec, prev_ts)
+    mqttc.available = not stale.is_stale(time.time())
+    mqttc.connect()
+    aligner = Aligner(cfg.align, log) if cfg.align.enabled else None
+    session=requests.Session()
+    signal.signal(signal.SIGTERM, _raise_exit)
+    signal.signal(signal.SIGINT, _raise_exit)
+
+    def _hung(idle_sec):
+        log.error("No finished cycle for %.0f s; stacks follow, restarting", idle_sec)
+        for h in logging.getLogger().handlers:
+            stream = getattr(h, "stream", None)
+            if stream is not None:
+                faulthandler.dump_traceback(file=stream, all_threads=True)
+        bye = threading.Thread(target=mqttc.close, daemon=True)
+        bye.start()
+        bye.join(5.0)           # the MQTT thread may be what hangs
+        os._exit(EX_WATCHDOG)
+
+    watchdog = Watchdog(max(300.0, 3.0 * max(cfg.interval_sec, cfg.quiet_interval_sec)), _hung)
+    watchdog.start()
+    try:
+        if cfg.meter_type == "digital":
+            service = DigitalService(cfg, log, mqttc, session, state, ocr=ocr, aligner=aligner)
+            while True:
+                wait = service.step()
+                watchdog.beat()
+                time.sleep(wait)
+        _run_mechanical(cfg, log, ocr, mqttc, stale, aligner, session, prev_total, prev_ts, watchdog)
+    finally:
+        log.info("Stopping")
+        watchdog.stop()
+        mqttc.close()

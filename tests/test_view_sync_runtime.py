@@ -11,6 +11,8 @@ from unittest.mock import MagicMock, patch
 
 import numpy as np
 
+import wtm.config
+import wtm.digital
 import watermeter as W
 from tests.view_sync_simulation import simulate
 
@@ -18,7 +20,7 @@ from tests.view_sync_simulation import simulate
 class TestViewSyncRuntime(unittest.TestCase):
     def test_config_defaults_and_custom_view_rotation(self):
         raw = {"esp32": {"base_url": "http://unused"}}
-        with patch.object(W, "load_yaml", return_value=raw):
+        with patch.object(wtm.config, "load_yaml", return_value=raw):
             cfg = W.load_config("unused")
             self.assertIsNone(cfg.view_dwells_sec)
             self.assertEqual(cfg.view_drift_per_sec, 0.0003)
@@ -102,7 +104,7 @@ class TestViewSyncRuntime(unittest.TestCase):
             now[0] += seconds
 
         log = MagicMock()
-        with patch.object(W, "capture_frame", side_effect=capture):
+        with patch.object(wtm.digital, "capture_frame", side_effect=capture):
             result = W.run_digital_cycle(cfg, ocr, aligner, None, None, log,
                                          phase=phase, gate=gate, clock=lambda: now[0],
                                          wall=lambda: 1000 + now[0], sleep=sleep)
@@ -133,8 +135,8 @@ class TestViewSyncRuntime(unittest.TestCase):
 
     def test_parse_failure_logs_without_observing_phase(self):
         p = W.ViewPhase()
-        with patch.object(W, "is_valid_digital_view", return_value=True), \
-                patch.object(W, "parse_digital_total", return_value=None):
+        with patch.object(wtm.digital, "is_valid_digital_view", return_value=True), \
+                patch.object(wtm.digital, "parse_digital_total", return_value=None):
             result, log, _ = self._cycle(["000057308"] * 3, p)
         self.assertEqual(result["reason"], "parse_failed")
         self.assertIsNone(p.last_obs)
@@ -165,7 +167,7 @@ class TestViewSyncRuntime(unittest.TestCase):
         results = [("".join(c for c in cells if c != "_"),
                     ["" if c == "_" else c for c in cells])
                    for cells in (b[:6], b[6:], n[:6], n[6:])]
-        with patch.object(W, "read_region_individual_digits", side_effect=results):
+        with patch.object(wtm.digital, "read_region_individual_digits", side_effect=results):
             result, _, ocr = self._cycle([], p, digital_total_int_digits=[[0, 0, 1, 1]] * 6,
                                          digital_total_frac_digits=[[0, 0, 1, 1]] * 3)
         self.assertTrue(result["success"])

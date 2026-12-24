@@ -16,6 +16,7 @@ import cv2
 import numpy as np
 import pytest
 
+import wtm.digital
 import watermeter as W
 from tests.test_digital import _seg_digit
 from watermeter import Config, FrameCorpus, RateEstimator, ReadingGate, ReadingStats
@@ -167,8 +168,8 @@ def _cycle(frames, gate, phase=None, corpus=None, stats=None, **cfg_fields):
         now[0] += s
 
     with pytest.MonkeyPatch.context() as m:
-        m.setattr(W, "capture_frame", capture)
-        m.setattr(W, "read_region_individual_digits", read)
+        m.setattr(wtm.digital, "capture_frame", capture)
+        m.setattr(wtm.digital, "read_region_individual_digits", read)
         result = W.run_digital_cycle(cfg, None, None, None, None, MagicMock(), sleep=sleep,
                                      gate=gate, phase=phase, clock=lambda: now[0],
                                      wall=lambda: 1000.0 + now[0], corpus=corpus, stats=stats)

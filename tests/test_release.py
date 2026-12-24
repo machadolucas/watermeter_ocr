@@ -157,6 +157,15 @@ def test_status_command(env):
     assert r.returncode == 0 and "running as pid 100" in r.stdout
 
 
+def test_release_without_the_vision_helper_keeps_the_old_one(env):
+    nb, no = _new_build(env)
+    no.unlink()
+    r = _run(env, f"stage_release {nb} {no} && activate_release")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "echo new" in (env["bin"] / "watermeter").read_text()
+    assert "echo old-ocr" in (env["bin"] / "ocr").read_text()
+
+
 def _state(env, age):
     p = env["tmp"] / "app" / "state.json"
     p.write_text(json.dumps({"total": 69.9, "ts": time.time() + age}, indent=2))

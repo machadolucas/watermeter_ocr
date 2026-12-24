@@ -113,12 +113,12 @@ service_reading() {
   return 1
 }
 
-stage_release() {  # <new watermeter binary> <new ocr binary>
+stage_release() {  # <new watermeter binary> <new ocr binary, may not exist>
   local staged="$BIN_DIR/.staged"
   rm -rf "$staged"
   mkdir -p "$staged"
   install -m 0755 "$1" "$staged/watermeter"
-  install -m 0755 "$2" "$staged/ocr"
+  if [ -f "$2" ]; then install -m 0755 "$2" "$staged/ocr"; fi
   _rel_log "Health gate 1: staged binary --check-config"
   if ! "$staged/watermeter" --check-config --config "$APP_ROOT/config.yaml"; then
     _rel_log "ERROR: the new binary failed --check-config; the running service is unchanged"
@@ -140,7 +140,7 @@ activate_release() {
     fi
   done
   for f in "${RELEASE_FILES[@]}"; do
-    mv -f "$staged/$f" "$BIN_DIR/$f"
+    if [ -e "$staged/$f" ]; then mv -f "$staged/$f" "$BIN_DIR/$f"; fi
   done
   if [ -f "$staged/launchd.plist" ]; then
     if [ -f "$PLIST" ]; then cp -p "$PLIST" "$BIN_DIR/launchd.plist.prev"; fi

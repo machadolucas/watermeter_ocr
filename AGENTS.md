@@ -15,7 +15,14 @@ Entry point: `main()` at [watermeter.py](watermeter.py). The mechanical pipeline
 
 | Path | Purpose |
 |------|---------|
-| [watermeter.py](watermeter.py) | Everything — config, OCR wrapper, dial/digit logic, alignment, MQTT, main loop (1190 lines, flat module) |
+| [watermeter.py](watermeter.py) | Entry point; re-exports every name of `wtm`, so `import watermeter` keeps working |
+| `wtm/config.py`, `wtm/util.py`, `wtm/parsing.py` | config.yaml (data classes, loading, validation); files, state, logging; LCD text → numbers |
+| `wtm/capture.py`, `wtm/align.py`, `wtm/digits.py` | one lit photo; warp onto the reference; seven-segment classifier |
+| `wtm/gate.py`, `wtm/view_phase.py`, `wtm/corpus.py` | acceptance gate, rate, freshness; LCD rotation; saved frames and counters |
+| `wtm/digital.py` | digital meter: `read_digital_frame`, `run_digital_cycle`, `handle_digital_result`, `DigitalService` |
+| `wtm/mqtt_client.py`, `wtm/overlay.py`, `wtm/app.py` | MQTT + discovery; debug pictures; command line, lock, watchdog, main loop |
+| `wtm/mechanical.py`, `wtm/vision.py` | odometer + dial meters; Apple Vision (`bin/ocr`) and the modes that need it. Nothing else depends on them |
+| [tools/replay.py](tools/replay.py) | Score saved frames, or replay a log through the gate |
 | [ocr.swift](ocr.swift) | Apple Vision CLI helper; reads one digit slice from a given ROI |
 | [config.yaml](config.yaml) | Default config; deploy copy lives at `~/watermeter/config.yaml` |
 | [install.sh](install.sh) | Bash installer: venv, Swift build, LaunchAgent, starter config; hands the release to `release.sh` |
@@ -94,12 +101,12 @@ ESP32 /capture_with_flashlight (JPEG via HTTP)
  cv2.imdecode → raw frame
         │
         ▼
- Aligner.align  (ORB features + RANSAC + similarity warp)    watermeter.py:752
+ Aligner.align  (ORB features + RANSAC + similarity warp)
         │                       │
    aligned frame            aligned_ok? (false falls through with raw frame)
         │
         ├─► for each of 4 dials:
-        │     read_dial(roi)                                  watermeter.py:463
+        │     read_dial(roi)
         │       ├─ detect_dial_center  (needle drop > Hough circles > geometric)
         │       ├─ detect_needle_by_color   (HSV red mask)
         │       ├─ detect_needle_by_lines   (Canny + HoughLinesP)
@@ -111,13 +118,13 @@ ESP32 /capture_with_flashlight (JPEG via HTTP)
         │   → (full_str, top_str, bottom_str)
         │
         ├─► compose_integer(obs, frac_prog, thr_up, thr_dn, prev_int_str)
-        │                                                      watermeter.py:625
+        │
         │   ripples dial-progress carry from rightmost → leftmost digit;
-        │   each position resolved by decide_digit (watermeter.py:565)
+        │   each position resolved by decide_digit 
         │
         ├─► total = integer + frac_pub
         │   guards: monotonic (no backward steps), big_jump (<= big_jump_guard m³)
-        │   fallback: estimate_total_from_dials  (watermeter.py:919)
+        │   fallback: estimate_total_from_dials  
         │
         ├─► MQTT publish:  home/watermeter/main/{value,rate,rate_lpm}
         │                  overlay JPEG → camera entity topic
@@ -126,8 +133,8 @@ ESP32 /capture_with_flashlight (JPEG via HTTP)
 ```
 
 Two fractions coexist — do not confuse:
-- **`frac_pub`** (line ~1087): what we **publish**. Sum of floored dial digits × factor. No double counting.
-- **`frac_prog`** (line ~1090): smooth progress `[0..1)` from the **tenths dial only**, used to drive rolling digit logic.
+- **`frac_pub`**: what we **publish**. Sum of floored dial digits × factor. No double counting.
+- **`frac_prog`**: smooth progress `[0..1)` from the **tenths dial only**, used to drive rolling digit logic.
 
 ## Digital-meter pipeline (`meter.type: digital`)
 
@@ -174,6 +181,8 @@ Measure the re-baseline span over the run, never over the last N readings: three
 
 Other parts of the digital decision path: `read_digital_frame` (one frame → state dict), `_verify` inside `run_digital_cycle` (second photo of a changed total), `ReadingGate.resolve` (fills 1-2 unreadable cells when only one total fits), `RateEstimator`, `FrameCorpus` + `tools/replay.py` (saved frames and log replay; run it before changing the classifier or the gate), `ReadingStats` (hourly `Reading hourly` line). `_drop_decimal_point` runs before the digit blob is dilated: the LCD's point used to merge with 0, 2, 6 and 8.
 
+Tests patch a function where it is used, not on the facade: `patch.object(wtm.digital, "capture_frame")`.
+
 ### The service around a cycle
 
 - `DigitalService.step()` is one cycle; `main()` only loops over it. Camera session, MQTT client and clocks are injected, so `tests/test_service.py` runs simulated hours. One failing cycle is logged and skipped; 10 in a row end the process.
@@ -204,21 +213,21 @@ The 7-segment classifier's vertical-segment probes overlapped the horizontal bar
 
 Break these and things go silently wrong.
 
-- **`cfg.dials[0]` MUST be the ×0.1 tenths wheel.** `frac_prog` at [watermeter.py:1090](watermeter.py:1090) hardcodes `dial_vals[0]` and `dial_vals[1]`; the YAML order is load-bearing. `config.yaml` already documents this (`dials[0]` is `dial_0_1`).
-- **`decide_digit` keeps `prev_digit` in the stable zone** (`thr_dn < progress < thr_up`). It only flips to a new value at the thresholds. Changing `rolling_threshold_up/down` shifts where OCR flips vs. where the previous value is trusted. See [watermeter.py:565](watermeter.py:565). The function is stateless per call — it does NOT infer a rollover from "low progress + all OCR None" (an earlier heuristic caused persistent OCR failure to creep the digit by 1 every cycle). If OCR is silent, the fallback prefers `prev_digit`.
-- **`estimate_total_from_dials` assumes < 1 m³ consumption per capture** — at most one rollover between samples. At 10 s sampling this is comfortably true for residential meters. If you change `interval_sec` or `quiet_interval_sec` to minutes, revisit. See [watermeter.py:919](watermeter.py:919).
-- **`VisionOCR._run` silently swallows subprocess errors** and returns `""`. Also truncates multi-char output to the first digit (`out[0] if len(out)>1 else out` at [watermeter.py:163](watermeter.py:163)) — intentional because Vision sometimes returns two digits during rollover. Callers must always handle empty strings.
+- **`cfg.dials[0]` MUST be the ×0.1 tenths wheel.** `frac_prog` at [the source] hardcodes `dial_vals[0]` and `dial_vals[1]`; the YAML order is load-bearing. `config.yaml` already documents this (`dials[0]` is `dial_0_1`).
+- **`decide_digit` keeps `prev_digit` in the stable zone** (`thr_dn < progress < thr_up`). It only flips to a new value at the thresholds. Changing `rolling_threshold_up/down` shifts where OCR flips vs. where the previous value is trusted. See [the source]. The function is stateless per call — it does NOT infer a rollover from "low progress + all OCR None" (an earlier heuristic caused persistent OCR failure to creep the digit by 1 every cycle). If OCR is silent, the fallback prefers `prev_digit`.
+- **`estimate_total_from_dials` assumes < 1 m³ consumption per capture** — at most one rollover between samples. At 10 s sampling this is comfortably true for residential meters. If you change `interval_sec` or `quiet_interval_sec` to minutes, revisit. See [the source].
+- **`VisionOCR._run` silently swallows subprocess errors** and returns `""`. Also truncates multi-char output to the first digit (`out[0] if len(out)>1 else out` at [the source]) — intentional because Vision sometimes returns two digits during rollover. Callers must always handle empty strings.
 - **`Aligner.align` returns `(img, None, False)` on failure** and processing continues on the raw frame. On the mechanical path `aligned_ok=False` is a normal steady state, not an error; the digital path ends the attempt as `align_failed` instead (see above).
 - **ROI format everywhere is `[x, y, w, h]` normalized to `[0..1]`**, not `[x1, y1, x2, y2]`. `norm_to_abs` converts to integer pixel rects.
 - **`read_dial` returns `reading % 10.0`** — a full revolution maps to `0.0`, never `10.0`. A test expecting `10.0` will fail.
-- **Dial reading history is persisted in `state.json`** (up to 20 per dial) and restored on startup ([watermeter.py:971](watermeter.py:971)). Temporal validation in `validate_reading_with_history` and prediction in `predict_expected_reading` depend on this history — resetting state.json is a legitimate fix when a dial is consistently misread and has polluted history.
+- **Dial reading history is persisted in `state.json`** (up to 20 per dial) and restored on startup ([the source]). Temporal validation in `validate_reading_with_history` and prediction in `predict_expected_reading` depend on this history — resetting state.json is a legitimate fix when a dial is consistently misread and has polluted history.
 - **The Swift helper's `--half top|bottom` carves 55% of height**, not 50% ([ocr.swift:34-38](ocr.swift:34)). Top and bottom intentionally overlap by ~10% so a digit mid-transition is visible in both crops.
 - **MQTT defaults cascade**: if `overlay.camera_topic` is omitted, it defaults to `{mqtt.topic}/debug/overlay`. Moving the `mqtt.topic` key or renaming it silently changes the overlay topic.
 - **HA discovery publishes fire from `MqttClient._on_connect`**, not from the main loop. They happen automatically on every (re)connect and are idempotent because the broker retains them. Do NOT add a per-loop `mqttc.discovery()` call — it just burns bandwidth.
 - **`MqttClient.connected` is gated on `reason_code == 0`.** A rejected CONNECT (bad credentials, protocol mismatch, access denied) leaves `connected=False` and `publish()` silently no-ops. Watch the logs for `MQTT connect rejected` to spot this. paho's loop thread owns connect/reconnect (`connect_async` + `loop_start` + `reconnect_delay_set(1, 60)`); `ensure_connection` no longer reconnects.
 - **Readings in `read_dial` are blended circularly** when `conf < 0.6` and a prediction is available. The helper is `circular_blend(a, b, alpha)` (mod 10). A previous linear blend produced nonsensical midpoints across the 9→0 wrap; do not revert without replacing the helper.
-- **Per-dial `reading_history` is only appended when `confidence > 0.2`.** Low-confidence fallback readings (blank frame → `reading=0.0`) were previously polluting the temporal validator; the gate lives in the main loop around [watermeter.py:1052](watermeter.py:1052).
-- **Digital pipeline bypasses `compose_integer` and all rolling-threshold logic.** LCD digits transition atomically; there's no in-between frame to arbitrate with top/bottom crops. Do NOT try to graft mechanical composition onto the digital path — it reintroduces the drift bug warned about at [watermeter.py:611-614](watermeter.py:611) (persistent silent OCR + stateless progress heuristics creeping the counter).
+- **Per-dial `reading_history` is only appended when `confidence > 0.2`.** Low-confidence fallback readings (blank frame → `reading=0.0`) were previously polluting the temporal validator; the gate lives in the main loop around [the source].
+- **Digital pipeline bypasses `compose_integer` and all rolling-threshold logic.** LCD digits transition atomically; there's no in-between frame to arbitrate with top/bottom crops. Do NOT try to graft mechanical composition onto the digital path — it reintroduces the drift bug warned about at [the source] (persistent silent OCR + stateless progress heuristics creeping the counter).
 - **`digital_total_regex` must accept both dotted and undotted input.** Vision is unreliable about the decimal point on 7-segment LCDs — some frames emit `"000100.000"`, others `"000100000"`. `parse_digital_total` injects a `.` at position `-3` when missing. The default regex `^\d{6}\.?\d{3}$` matches both; a stricter regex will silently drop half your readings.
 - **`run_digital_cycle` is the ONLY place that retries within a single capture cycle.** The display auto-cycles between 3 views (measured 2026-11-04: numeric 11.0 s, diagnostic B 3.9 s, diagnostic A 5.0 s; period 20.0 s). Adding ad-hoc retries elsewhere compounds the budget and can overrun `interval_sec`. If you need more retries, tune `digital_max_retries` in config.
 - **`digital_retry_delay_sec` must exceed the longest diag-view dwell (5.0 s, diagnostic A).** Shorter delays phase-lock: every retry lands on the same diagnostic screen. The default 5.5 s guarantees a retry crosses at least one dwell boundary. If the meter's firmware changes dwell times, recheck this.
@@ -231,7 +240,7 @@ Break these and things go silently wrong.
 
 - **`load_config` validates** (since 2026-11-11) and raises `ConfigError` with every problem as `dotted.key: message`. Pass 1 (`_validate_raw`) checks the YAML: unknown keys against `_CONFIG_SCHEMA` (with a did-you-mean), types, enums, ranges, ROI shapes, regexes, quoted `HH:MM`. Pass 2 (`_validate_built`) checks the built Config: digital total source, int/frac sides together, cell counts vs the parser (`digit_count_problem` / `flow_count_problem`), `ViewPhase` dwell rules, `dials[0].factor == 0.1`. **A new config key must be added to `_CONFIG_SCHEMA`**, or every config using it fails to load. `runtime_config_problems` (mechanical needs ≥ 2 dials) is checked only by `main()`, so tools and tests can load a dial-less config. `main()` exits 78 before logging/MQTT/network; `--check-config` validates and exits, and release.sh's gate 1 depends on it.
 - **Digit-cell counts come from the parser.** Split mode hands `parse_digital_total` the string `f"{int}.{frac}"`, so a count is valid exactly when that many zeros parse (`valid_total_digit_counts`; 6 + 3 for the default regex). Per-digit flow cells are joined without a dot (`valid_flow_digit_counts`; 5–8). calibrate.py uses the same helpers for its slot counts and payload checks.
-- `rois.digits` is a **single window** split `digits.count` ways by `build_digit_rois` at [watermeter.py:944](watermeter.py:944). `digits.count` must match the physical meter; the current meter has 5.
+- `rois.digits` is a **single window** split `digits.count` ways by `build_digit_rois` at [the source]. `digits.count` must match the physical meter; the current meter has 5.
 - `per_digit_inset` shrinks each derived digit cell inward. Too high and Vision sees nothing; too low and it includes the plastic frame.
 - `dials[].rotation` is `cw` or `ccw`; `zero_angle_deg` is where "0" points relative to screen coordinates (-90 = top). Nudge by ±5–10° if readings are consistently offset.
 - `alignment.anchor_rois` is a list of normalized `[x, y, w, h]` rects that mask where ORB looks for features; keep them over stable printed areas, not over moving needles.
@@ -244,10 +253,10 @@ Break these and things go silently wrong.
 ## Extension points
 
 - **Add a dial**: append to `rois.dials` with its `factor`. Verify `dials[0]` stays the tenths wheel. `frac_prog` may need updating if the new dial sits between tenths and the existing hundredths.
-- **Swap OCR backend**: implement the `VisionOCR.full_top_bottom(img_path, roi) -> (full, top, bottom)` interface at [watermeter.py:155](watermeter.py:155). Each returned value is a one-char digit string or `""`. Keep the silent-failure contract.
-- **Additional sanity check on total**: either extend `estimate_total_from_dials` or add inline logic around [watermeter.py:1111](watermeter.py:1111) where `big_jump_guard` is consulted.
-- **New Home Assistant sensor**: add a discovery payload in `MqttClient.discovery` at [watermeter.py:709](watermeter.py:709) and publish its value in the main loop.
-- **New guard/clamp**: the publish branch at [watermeter.py:1122-1131](watermeter.py:1122) is where `publish_total` is decided separately from the raw `total` — add behavior there if you want the raw reading logged but not published.
+- **Swap OCR backend**: implement the `VisionOCR.full_top_bottom(img_path, roi) -> (full, top, bottom)` interface at [the source]. Each returned value is a one-char digit string or `""`. Keep the silent-failure contract.
+- **Additional sanity check on total**: either extend `estimate_total_from_dials` or add inline logic around [the source] where `big_jump_guard` is consulted.
+- **New Home Assistant sensor**: add a discovery payload in `MqttClient.discovery` at [the source] and publish its value in the main loop.
+- **New guard/clamp**: the publish branch at [the source] is where `publish_total` is decided separately from the raw `total` — add behavior there if you want the raw reading logged but not published.
 - **Changing ROIs**: prefer `python3 calibrate.py` over hand-editing `config.yaml`. The tool validates (ROI bounds, positional per-digit cells with no gaps, counts vs the parser, dial ordering, round-trip through `load_config`) before writing, serializes saves (`_SAVE_LOCK`, unique temp file) and creates a unique 0600 backup. Every route needs the per-run session token (`X-Calibrate-Token` header or `?token=`); bodies are capped at 64 KiB and the socket timeout is 15 s. The digital **Test** button runs `run_digital_cycle` on the cached frame through `_FrameSession` with a temp `image_path`, no retries, no aligner unless `reference.jpg` exists, and no debug writes. It must never publish or touch the live service's files. Hand-editing is the fallback for headless boxes — see [docs/CONFIGURATION.md](docs/CONFIGURATION.md) § "Manual ROI tuning".
 - **Physical meter replacement**: the full procedure lives in [docs/CONFIGURATION.md](docs/CONFIGURATION.md) § "Meter-swap procedure". Short version: stop LaunchAgent → delete `reference.jpg` → run `calibrate.py` → `watermeter.py --reset-total 0` → restart LaunchAgent.
 - **Swap to a digital LCD meter**: set `meter.type: digital` in config, bump `processing.interval_sec` to 15, calibrate the two line ROIs, then the standard meter-swap procedure. State's `meter_type` field auto-discards `prev_total` on mismatch. See [docs/CONFIGURATION.md](docs/CONFIGURATION.md) § "Digital meter".

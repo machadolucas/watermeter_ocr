@@ -13,6 +13,7 @@ import numpy as np
 import pytest
 
 import cv2
+import wtm.mechanical
 import watermeter as watermeter_module
 
 from watermeter import (
@@ -206,11 +207,11 @@ def test_detect_dial_center_accepts_legacy_and_opencv5_hough_circle_shapes(
     circles = np.asarray([[50.0, 51.0, 30.0], [52.0, 50.0, 29.0]], dtype=np.float32)
     if not opencv5_shape:
         circles = circles.reshape(1, 2, 3)
-    monkeypatch.setattr(watermeter_module, "detect_needle_center", lambda _img: None)
+    monkeypatch.setattr(wtm.mechanical, "detect_needle_center", lambda _img: None)
     monkeypatch.setattr(cv2, "cvtColor", lambda *_args, **_kwargs: np.zeros((100, 100), np.uint8))
     monkeypatch.setattr(cv2, "GaussianBlur", lambda image, *_args, **_kwargs: image)
     monkeypatch.setattr(cv2, "HoughCircles", lambda *_args, **_kwargs: circles)
-    monkeypatch.setattr(watermeter_module, "detect_dial_markings", lambda *_args: (0.0, 0.5))
+    monkeypatch.setattr(wtm.mechanical, "detect_dial_markings", lambda *_args: (0.0, 0.5))
 
     result = detect_dial_center(img)
 

@@ -399,7 +399,7 @@ class TestRunDigitalCycle:
             def fake(cfg, session, log, **kw):
                 calls["n"] += 1
                 return return_value if return_value is not None else _dummy_frame()
-        monkeypatch.setattr("watermeter.capture_frame", fake)
+        monkeypatch.setattr("wtm.digital.capture_frame", fake)
         return calls
 
     def test_first_attempt_succeeds(self, monkeypatch):
