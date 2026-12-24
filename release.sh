@@ -10,9 +10,15 @@
 #                                   and run health gate 2: the job must reach
 #                                   "running" and keep the same pid for
 #                                   HEALTH_WAIT_SEC (a crash loop changes the
-#                                   pid). On failure it rolls back to *.prev.
-#   rollback_release                put *.prev back (the replaced binaries are
-#                                   kept as *.rolled-back) and restart.
+#                                   pid). Health gate 3: if the old release was
+#                                   reading the meter, the new one must accept a
+#                                   reading within READING_WAIT_SEC. On failure
+#                                   it rolls back to *.prev.
+#   rollback_release                put *.prev back, launchd plist included (the
+#                                   replaced binaries are kept as *.rolled-back)
+#                                   and restart.
+#
+# The new plist is staged as $BIN_DIR/.staged/launchd.plist by install.sh (optional).
 #
 # Sourced by install.sh. Run directly for a manual rollback or a health check:
 #   ./release.sh rollback
@@ -28,6 +34,10 @@ SERVICE_LABEL="${SERVICE_LABEL:-com.watermeter.ocr}"
 LAUNCHCTL="${LAUNCHCTL:-launchctl}"
 HEALTH_WAIT_SEC="${HEALTH_WAIT_SEC:-20}"
 HEALTH_POLL_SEC="${HEALTH_POLL_SEC:-2}"
+# Cycles are 60-80 s apart in quiet hours and the LCD phase is unknown after a restart.
+READING_WAIT_SEC="${READING_WAIT_SEC:-300}"
+READING_FRESH_SEC="${READING_FRESH_SEC:-300}"
+STATE_FILE="${STATE_FILE:-$APP_ROOT/state.json}"
 RELEASE_FILES=(watermeter ocr)
 
 _rel_log() { echo "[watermeter] $*"; }
@@ -39,9 +49,10 @@ _rel_field() {  # <launchctl print output> <field>: top-level fields are one tab
 
 _restart_service() {
   "$LAUNCHCTL" bootout "$(_rel_domain)" "$PLIST" 2>/dev/null || true
-  # bootstrap right after bootout can race the teardown (error 5); retry briefly.
+  # bootstrap races the teardown (error 5) until the old process is gone, and it
+  # may take ExitTimeOut (20 s) to switch the flash off; keep trying that long.
   local i
-  for i in 1 2 3 4 5; do
+  for ((i = 0; i < 25; i++)); do
     if "$LAUNCHCTL" bootstrap "$(_rel_domain)" "$PLIST"; then
       return 0
     fi
@@ -81,6 +92,27 @@ service_healthy() {
   done
 }
 
+# Unix time of the last accepted reading, 0 if there is none.
+last_reading_ts() {
+  local ts=""
+  [ -f "$STATE_FILE" ] && ts="$(sed -nE 's/.*"ts": *([0-9]+).*/\1/p' "$STATE_FILE" | head -1)"
+  echo "${ts:-0}"
+}
+
+# Health gate 3: a reading newer than <since>.
+service_reading() {
+  local since="$1" start=$SECONDS
+  while [ $((SECONDS - start)) -lt "$READING_WAIT_SEC" ]; do
+    if [ "$(last_reading_ts)" -gt "$since" ]; then
+      _rel_log "health: first reading after $((SECONDS - start))s"
+      return 0
+    fi
+    sleep "$HEALTH_POLL_SEC"
+  done
+  _rel_log "health: no accepted reading within ${READING_WAIT_SEC}s"
+  return 1
+}
+
 stage_release() {  # <new watermeter binary> <new ocr binary>
   local staged="$BIN_DIR/.staged"
   rm -rf "$staged"
@@ -96,7 +128,7 @@ stage_release() {  # <new watermeter binary> <new ocr binary>
 }
 
 activate_release() {
-  local staged="$BIN_DIR/.staged" f had_prev=0
+  local staged="$BIN_DIR/.staged" f had_prev=0 now was_reading=0
   if [ ! -x "$staged/watermeter" ]; then
     _rel_log "ERROR: nothing staged (run stage_release first)"
     return 1
@@ -110,9 +142,17 @@ activate_release() {
   for f in "${RELEASE_FILES[@]}"; do
     mv -f "$staged/$f" "$BIN_DIR/$f"
   done
+  if [ -f "$staged/launchd.plist" ]; then
+    if [ -f "$PLIST" ]; then cp -p "$PLIST" "$BIN_DIR/launchd.plist.prev"; fi
+    mv -f "$staged/launchd.plist" "$PLIST"
+  fi
   rmdir "$staged"
+  now="$(date +%s)"
+  if [ $((now - $(last_reading_ts))) -lt "$READING_FRESH_SEC" ]; then was_reading=1; fi
   _rel_log "Restarting the service; health gate 2 (${HEALTH_WAIT_SEC}s)"
-  if _restart_service && service_healthy; then
+  if _restart_service && service_healthy \
+     && { [ "$was_reading" = 0 ] || service_reading "$now"; }; then
+    [ "$was_reading" = 1 ] || _rel_log "WARNING: the old release had no fresh reading, so gate 3 was skipped"
     _rel_log "Release is healthy; previous binaries kept as *.prev"
     return 0
   fi
@@ -138,6 +178,9 @@ rollback_release() {
     fi
     cp -p "$BIN_DIR/$f.prev" "$BIN_DIR/$f"
   done
+  if [ -f "$BIN_DIR/launchd.plist.prev" ]; then
+    cp -p "$BIN_DIR/launchd.plist.prev" "$PLIST"
+  fi
   _rel_log "Rolled back to the previous binaries; restarting"
   _restart_service && service_healthy
 }

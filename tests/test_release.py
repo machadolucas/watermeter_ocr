@@ -5,9 +5,11 @@ APP_ROOT; nothing touches the real LaunchAgent.
 """
 from __future__ import annotations
 
+import json
 import os
 import stat
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -51,7 +53,7 @@ esac
 exit 0""")
     e = dict(os.environ, APP_ROOT=str(root), BIN_DIR=str(bindir),
              PLIST=str(tmp_path / "com.watermeter.ocr.plist"), LAUNCHCTL=str(launchctl),
-             HEALTH_WAIT_SEC="1", HEALTH_POLL_SEC="0.2")
+             HEALTH_WAIT_SEC="1", HEALTH_POLL_SEC="0.2", READING_WAIT_SEC="2")
     new = tmp_path / "new"
     new.mkdir()
     return {"env": e, "bin": bindir, "state": state, "new": new, "tmp": tmp_path}
@@ -153,6 +155,51 @@ def test_status_command(env):
     r = subprocess.run(["bash", str(RELEASE), "status"], env=env["env"],
                        capture_output=True, text=True, timeout=60)
     assert r.returncode == 0 and "running as pid 100" in r.stdout
+
+
+def _state(env, age):
+    p = env["tmp"] / "app" / "state.json"
+    p.write_text(json.dumps({"total": 69.9, "ts": time.time() + age}, indent=2))
+    return p
+
+
+def test_release_that_reads_nothing_rolls_back(env):
+    nb, no = _new_build(env)
+    _state(env, -30)                    # the old release was reading
+    r = _run(env, f"stage_release {nb} {no} && activate_release")
+    assert r.returncode == 1
+    assert "no accepted reading" in r.stdout and "rolling back" in r.stdout
+    assert "echo old" in (env["bin"] / "watermeter").read_text()
+
+
+def test_release_that_reads_passes_gate_3(env):
+    nb, no = _new_build(env)
+    _state(env, -30)
+    # The stub "service" accepts a reading as soon as it is bootstrapped.
+    later = json.dumps({"total": 70, "ts": time.time() + 60}, indent=2)
+    (env["tmp"] / "later.json").write_text(later)
+    r = _run(env, f"_restart_service() {{ cp {env['tmp']}/later.json $STATE_FILE; }}; "
+                  f"stage_release {nb} {no} && activate_release")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "first reading after" in r.stdout
+
+
+def test_gate_3_is_skipped_when_the_old_release_was_blind(env):
+    nb, no = _new_build(env)
+    _state(env, -4000)
+    r = _run(env, f"stage_release {nb} {no} && activate_release")
+    assert r.returncode == 0 and "gate 3 was skipped" in r.stdout
+
+
+def test_rollback_restores_the_launchd_job(env):
+    plist = Path(env["env"]["PLIST"])
+    plist.write_text("old job")
+    nb, no = _new_build(env)
+    r = _run(env, f"stage_release {nb} {no} && echo new job > $BIN_DIR/.staged/launchd.plist "
+                  "&& activate_release")
+    assert r.returncode == 0 and plist.read_text() == "new job\n"
+    assert _run(env, "rollback_release").returncode == 0
+    assert plist.read_text() == "old job"
 
 
 def test_install_sh_uses_the_transaction():

@@ -66,7 +66,9 @@ The service exits 78 (EX_CONFIG) before logging, MQTT or any network access when
 | `processing.interval_sec` | `10` | Normal sampling interval. |
 | `processing.retry_backoff_sec` | `5` | Delay after a failed capture before retrying. |
 | `processing.image_path` | `/tmp/water_raw.jpg` | Where the fetched JPEG is cached. |
-| `processing.image_timeout` | `8.0` | HTTP timeout for the ESP32 capture. |
+| `processing.image_timeout` | `8.0` | HTTP read timeout for the ESP32. One photo may take 15 s at most, however slowly it trickles in. |
+| `esp32.connect_timeout_sec` | `2.0` | HTTP connect timeout. When the connection was never made, no flash-off is sent. |
+| `esp32.min_brightness` | `0` | *(digital)* Mean grey level below which a photo is `dark_frame` (flash off) and not aligned. A lit frame is around 85, an unlit one 10-27; `35` suits this camera. `0` disables. |
 | `processing.max_image_bytes` | `2000000` | Empty or larger HTTP bodies are treated as capture failures. |
 | `processing.save_debug_overlays` | `true` | Whether to write annotated overlay JPEGs. |
 | `processing.debug_dir` | `~/watermeter/debug` | Overlay destination. |
@@ -89,6 +91,7 @@ The service exits 78 (EX_CONFIG) before logging, MQTT or any network access when
 | `overlay.camera_topic` | `{mqtt.topic}/debug/overlay` | Topic the overlay JPEG is published to. |
 | `overlay.font_scale`, `font_thickness`, `outline_thickness`, `line_thickness` | — | Overlay rendering. |
 | `overlay.jpeg_quality` | `85` | Re-encode quality before MQTT publish. |
+| `overlay.idle_interval_sec` | `600` | *(digital)* The overlay is drawn when the total or the status changes and on every failed attempt, and otherwise this often. `0` draws every attempt. |
 | `digits.count` | `5` | *(mechanical)* Number of odometer digits. MUST match the physical meter. |
 | `digits.per_digit_inset` | `0.10` | *(mechanical)* Fraction of each cell's width/height trimmed inward (avoids grabbing the plastic frame). |
 | `digits.rolling_threshold_up` | `0.92` | *(mechanical)* Progress level above which the rolling-digit resolver commits to the NEW digit. |
@@ -394,7 +397,7 @@ The new meter starts at its own reading (usually 0 m³, sometimes the utility pr
 
 ```bash
 # New meter starting at 0
-.venv/bin/python3 watermeter.py --config ~/watermeter/config.yaml --reset-total
+.venv/bin/python3 watermeter.py --config ~/watermeter/config.yaml --reset-total      # no total: the next readings that agree become the baseline
 
 # Or starting at a specific value
 .venv/bin/python3 watermeter.py --config ~/watermeter/config.yaml --reset-total 12.345
@@ -425,7 +428,7 @@ The procedure is the same as above, with three differences:
 
 1. **Set `meter.type: digital`** in `~/watermeter/config.yaml` *before* running `calibrate.py` (so the UI shows line ROIs instead of dials).
 2. **Recommended**: bump `processing.interval_sec` to `15` — see "Retry budget" under the [Digital meter](#digital-meter) section.
-3. **On first start**, `state.json` will contain `meter_type: mechanical` from the old install. The service detects this, logs `state.json meter_type='mechanical' != config meter_type='digital'; discarding prev_total`, and the next reading becomes the new baseline. No user action required — but running `--reset-total` explicitly is cleaner if you know the new meter's starting value.
+3. **On first start**, `state.json` will contain `meter_type: mechanical` from the old install. The service detects this, logs `state.json meter_type='mechanical' != config meter_type='digital'; discarding prev_total`, and the next readings that agree become the new baseline. No user action required — but running `--reset-total` explicitly is cleaner if you know the new meter's starting value.
 
 Example end-to-end after the new meter is installed:
 
@@ -435,7 +438,7 @@ launchctl unload ~/Library/LaunchAgents/com.watermeter.ocr.plist
 rm ~/watermeter/reference.jpg                                  # fresh reference for the new face
 ~/watermeter/venv/bin/python3 calibrate.py                     # draw two line ROIs + anchors
 ~/watermeter/venv/bin/python3 watermeter.py \
-    --config ~/watermeter/config.yaml --reset-total 0          # or whatever the LCD shows
+    --config ~/watermeter/config.yaml --reset-total            # the first readings that agree become the total
 launchctl load ~/Library/LaunchAgents/com.watermeter.ocr.plist
 tail -f ~/watermeter/watermeter.log
 ```

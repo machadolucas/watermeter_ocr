@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from watermeter import Config, reset_state
+from watermeter import Config, load_state, reset_state
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -108,14 +108,15 @@ class TestResetTotalCli:
             cmd, cwd=str(tmp_path), env=env, capture_output=True, text=True, timeout=15
         )
 
-    def test_flag_no_value_resets_to_zero(self, tmp_path):
-        config_path, state_path = _write_minimal_config(tmp_path)
+    def test_flag_no_value_stores_no_total(self, tmp_path):
+        # A new meter that shows 57 m³ must not be compared with 0: the gate
+        # would refuse it for a day.
+        config_path, _ = _write_minimal_config(tmp_path)
+        (tmp_path / "state.json").write_text(json.dumps({"total": 1037.0, "ts": 1.0}))
+        (tmp_path / "state.json.prev").write_text(json.dumps({"total": 1036.9, "ts": 1.0}))
         result = self._invoke(["--config", str(config_path), "--reset-total"], tmp_path)
         assert result.returncode == 0, result.stderr
-        assert state_path.exists()
-        state = json.loads(state_path.read_text())
-        assert state["total"] == 0.0
-        assert state["dial_histories"] == {}
+        assert load_state(str(tmp_path / "state.json"), None)["total"] is None
 
     def test_flag_with_value(self, tmp_path):
         config_path, state_path = _write_minimal_config(tmp_path)

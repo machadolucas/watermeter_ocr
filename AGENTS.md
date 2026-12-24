@@ -76,7 +76,7 @@ pytest -q tests/test_digit_logic.py -k rollover   # selective run
 python3 calibrate.py                               # browser opens at 127.0.0.1:8765/?token=...
 
 # Reset the running total (e.g. new physical meter starts at 0)
-python3 watermeter.py --config ~/watermeter/config.yaml --reset-total 0
+python3 watermeter.py --config ~/watermeter/config.yaml --reset-total   # service stopped; the next agreeing readings become the total
 
 # Service control
 launchctl unload ~/Library/LaunchAgents/com.watermeter.ocr.plist
@@ -173,6 +173,16 @@ The meter is bidirectional, and the re-baseline frees a total trapped high by an
 Measure the re-baseline span over the run, never over the last N readings: three readings at the live 20 s interval span 40 s, so the old 60 s rule could not fire (23 min of a wrong total, 2026-11-12). Tests must use the live intervals (20 and 60 s), not a convenient 30 s.
 
 Other parts of the digital decision path: `read_digital_frame` (one frame → state dict), `_verify` inside `run_digital_cycle` (second photo of a changed total), `ReadingGate.resolve` (fills 1-2 unreadable cells when only one total fits), `RateEstimator`, `FrameCorpus` + `tools/replay.py` (saved frames and log replay; run it before changing the classifier or the gate), `ReadingStats` (hourly `Reading hourly` line). `_drop_decimal_point` runs before the digit blob is dilated: the LCD's point used to merge with 0, 2, 6 and 8.
+
+### The service around a cycle
+
+- `DigitalService.step()` is one cycle; `main()` only loops over it. Camera session, MQTT client and clocks are injected, so `tests/test_service.py` runs simulated hours. One failing cycle is logged and skipped; 10 in a row end the process.
+- `Watchdog`: no finished cycle for 5 min → stacks to the log, exit 70, launchd restarts. `expire_after` in discovery is HA's independent check of the same thing.
+- SIGTERM raises `SystemExit` in the main thread, so every `finally` runs: flash off, then MQTT "offline" and disconnect. Never catch `BaseException` on that path.
+- `ServiceLock` (`service.lock` beside `state.json`): one copy per state file. A foreground run and `--reset-total` need the LaunchAgent stopped.
+- `save_json` fsyncs, renames and keeps `state.json.prev`; `load_state` falls back to it and clamps a future timestamp. A clock jump while running is handled by `ReadingGate.shift_time`.
+- The per-digit path writes no image files (`needs_image_files`); only Vision reads frames by path.
+- Release gate 3 (`release.sh`): if the old build was reading the meter, the new one must accept a reading within 5 min, or everything, plist included, rolls back. The build's git version is logged at start.
 
 ### LCD view rotation and `ViewPhase`
 

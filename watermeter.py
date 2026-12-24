@@ -5,7 +5,8 @@
 Water meter reader (Mac) with reference-image alignment.
 See README for details.
 """
-import os, re, sys, time, json, math, subprocess, logging, argparse, difflib
+import os, re, sys, time, json, math, signal, subprocess, logging, argparse, difflib
+import faulthandler, fcntl, threading
 from dataclasses import dataclass, field
 from typing import List, Tuple, Optional
 from datetime import datetime
@@ -15,13 +16,36 @@ import cv2
 import numpy as np
 import paho.mqtt.client as mqtt
 
+try:
+    from _build_info import VERSION     # written by install.sh, git commit of the build
+except ImportError:
+    VERSION = "dev"
+
 _DEFAULT_DIGITAL_TOTAL_REGEX = r"^\d{6}\.?\d{3}$"
 _DEFAULT_DIGITAL_FLOW_REGEX = r"^\d{2,5}\.?\d{3}$"
 
 def load_yaml(path): return yaml.safe_load(open(path,"r"))
-def save_json(path,obj):
-    tmp=path+".tmp"; open(tmp,"w").write(json.dumps(obj,indent=2))
-    os.replace(tmp,path)
+def save_json(path, obj):
+    """Replace `path` atomically and keep the previous file as `<path>.prev`.
+
+    The data is on disk before the rename. Without the explicit close and
+    fsync a full disk lost the write silently and the rename then installed an
+    empty state file; the next start had no total and took any first reading.
+    """
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        f.write(json.dumps(obj, indent=2))
+        f.flush()
+        os.fsync(f.fileno())
+    if os.path.exists(path):
+        prev = path + ".prev"
+        try:
+            if os.path.exists(prev):
+                os.unlink(prev)
+            os.link(path, prev)
+        except OSError:
+            pass            # the copy is a bonus; never block the save
+    os.replace(tmp, path)
 def setup_logging(path, max_bytes, backup_count):
     """Log to a size-rotated file at INFO level; returns the handler."""
     import logging.handlers
@@ -33,12 +57,23 @@ def setup_logging(path, max_bytes, backup_count):
     return h
 
 
-def load_state(path, log):
-    """Load state.json defensively; always returns a dict with the four keys."""
+def load_state(path, log, now=None):
+    """Load state.json defensively; always returns a dict with the four keys.
+
+    An unreadable file falls back to `<path>.prev`. A timestamp in the future
+    (clock set back, or wrong at boot) is clamped to now: the gate allows a
+    step in proportion to the time since the last reading, so a future one
+    blocked every reading until the clock caught up.
+    """
     out = {"total": None, "ts": None, "meter_type": None, "dial_histories": {}}
     raw = read_json(path, None)
     if not isinstance(raw, dict):
-        return out
+        if os.path.exists(path):
+            log.warning("%s is unreadable; trying the previous copy", path)
+        raw = read_json(path + ".prev", None)
+        if not isinstance(raw, dict):
+            return out
+        log.warning("Using the saved total from %s.prev", path)
     def _num(v):
         return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
     total = raw.get("total")
@@ -52,6 +87,11 @@ def load_state(path, log):
     else:
         ts = raw.get("ts")
         out["ts"] = ts if _num(ts) else None
+    now = time.time() if now is None else now
+    if out["ts"] is not None and out["ts"] > now + 5.0:
+        log.warning("state.json timestamp is %.0f s in the future; using the current time",
+                    out["ts"] - now)
+        out["ts"] = now
     out["meter_type"] = raw.get("meter_type")
     dh = raw.get("dial_histories")
     out["dial_histories"] = dh if isinstance(dh, dict) else {}
@@ -131,6 +171,10 @@ class Config:
     # esp32_camera_web_server can answer the first snapshot with a frame buffered
     # before the flash came on (dark, returned in <0.1 s); throw this many away.
     esp32_discard_frames:int=1
+    esp32_connect_timeout_sec:float=2.0   # image_timeout is the read timeout
+    # A lit frame has a mean grey level around 85, an unlit one 10-27. Frames
+    # below this are "dark_frame" and never reach alignment. 0 disables.
+    esp32_min_brightness:float=0.0
     interval_sec:int=10; retry_backoff_sec:int=5
     image_path:str="/tmp/water_raw.jpg"; image_timeout:float=8.0
     max_image_bytes:int=2_000_000
@@ -170,6 +214,9 @@ class Config:
     overlay_camera_name: str = "Water Meter Overlay"
     overlay_camera_unique_id: str = "water_overlay_macocr"
     overlay_jpeg_quality: int = 85
+    # The overlay is written / published when the total or the status changes,
+    # on every failed attempt, and otherwise this often. 0 = every attempt.
+    overlay_idle_interval_sec: float = 600.0
     quiet_hours_enabled: bool = False
     quiet_start: str = "00:00"
     quiet_end: str = "07:00"
@@ -320,6 +367,8 @@ def _build_config(raw)->Config:
         esp32_flash_off_path=raw.get("esp32",{}).get("flash_off_path","/light/Flash/turn_off"),
         esp32_flash_settle_sec=float(raw.get("esp32",{}).get("flash_settle_sec",1.0)),
         esp32_discard_frames=int(raw.get("esp32",{}).get("discard_frames",1)),
+        esp32_connect_timeout_sec=float(raw.get("esp32",{}).get("connect_timeout_sec",2.0)),
+        esp32_min_brightness=float(raw.get("esp32",{}).get("min_brightness",0.0)),
         interval_sec=raw.get("processing",{}).get("interval_sec",10),
         retry_backoff_sec=raw.get("processing",{}).get("retry_backoff_sec",5),
         image_path=raw.get("processing",{}).get("image_path","/tmp/water_raw.jpg"),
@@ -371,6 +420,7 @@ def _build_config(raw)->Config:
         overlay_camera_name = ov.get("camera_name", "Water Meter Overlay"),
         overlay_camera_unique_id = ov.get("camera_unique_id", "water_overlay_macocr"),
         overlay_jpeg_quality = ov.get("jpeg_quality", 85),
+        overlay_idle_interval_sec = float(ov.get("idle_interval_sec", 600.0)),
         quiet_hours_enabled = qh.get("enabled", False),
         quiet_start         = qh.get("start",  "00:00"),
         quiet_end           = qh.get("end",    "07:00"),
@@ -435,7 +485,8 @@ class ConfigError(ValueError):
 # leaf. Anything else in the YAML is a typo that would silently be a default.
 _CONFIG_SCHEMA = {
     "esp32": dict.fromkeys(["base_url", "capture_mode", "snapshot_url", "flash_on_path",
-                            "flash_off_path", "flash_settle_sec", "discard_frames"]),
+                            "flash_off_path", "flash_settle_sec", "discard_frames",
+                            "connect_timeout_sec", "min_brightness"]),
     "meter": dict.fromkeys(["type"]),
     "processing": {
         **dict.fromkeys(["interval_sec", "retry_backoff_sec", "image_path", "image_timeout",
@@ -467,7 +518,7 @@ _CONFIG_SCHEMA = {
                                 "max_translation_frac"]),
     "overlay": dict.fromkeys(["font_scale", "font_thickness", "outline_thickness",
                               "line_thickness", "publish_mqtt", "camera_topic", "camera_name",
-                              "camera_unique_id", "jpeg_quality"]),
+                              "camera_unique_id", "jpeg_quality", "idle_interval_sec"]),
     "auto_centering": dict.fromkeys(["enabled", "smoothing_alpha", "min_confidence_threshold"]),
     "digital": {
         **dict.fromkeys(["total_regex", "flow_regex", "max_retries", "retry_delay_sec",
@@ -739,6 +790,7 @@ def _validate_raw(raw):
     c.boolean("overlay.publish_mqtt", ov.get("publish_mqtt"))
     for k in ("camera_topic", "camera_name", "camera_unique_id"):
         c.string(f"overlay.{k}", ov.get(k))
+    c.num("overlay.idle_interval_sec", ov.get("idle_interval_sec"), lo=0)
     c.num("overlay.jpeg_quality", ov.get("jpeg_quality"), lo=1, hi=100, integer=True)
 
     ac = sec("auto_centering")
@@ -1612,7 +1664,8 @@ class ReadingGate:
                  immediate_dt_cap_sec=75.0, slack_l=1, confirm_min_gap_sec=15.0,
                  candidate_ttl_sec=600.0, rebaseline_count=3,
                  rebaseline_min_span_sec=60.0, last_l=None, last_ts=None,
-                 burst_max_lpm=120.0, burst_count=3, resolved_max_sec=3600.0):
+                 burst_max_lpm=120.0, burst_count=3, resolved_max_sec=3600.0,
+                 confirm_baseline=False):
         self.max_flow_lpm = float(max_flow_lpm)
         self.confirm_above_lpm = float(confirm_above_lpm)
         self.immediate_dt_cap_sec = float(immediate_dt_cap_sec)
@@ -1625,6 +1678,7 @@ class ReadingGate:
         self.burst_min_lpm = 0.75 * self.max_flow_lpm
         self.burst_count = max(3, int(burst_count))
         self.resolved_max_sec = float(resolved_max_sec)
+        self.confirm_baseline = bool(confirm_baseline)
         self.last_l = last_l
         self.last_ts = last_ts
         self.last_full_ts = last_ts  # last accepted reading with every cell readable
@@ -1650,6 +1704,7 @@ class ReadingGate:
             rebaseline_count=cfg.rebaseline_count,
             rebaseline_min_span_sec=cfg.rebaseline_min_span_sec,
             burst_max_lpm=cfg.burst_max_lpm,
+            confirm_baseline=True,
             last_l=None if last_total_m3 is None else to_litres(last_total_m3),
             last_ts=last_ts,
         )
@@ -1658,6 +1713,21 @@ class ReadingGate:
     def pending(self):
         """True while a rejected reading waits for more evidence (sample fast)."""
         return bool(self.candidate or self.backward or self.climbing)
+
+    def shift_time(self, delta):
+        """The wall clock jumped by `delta` seconds: move every stored time with
+        it. All bounds are litres per elapsed second, so a clock set back by an
+        hour would otherwise allow almost no step for an hour."""
+        def move(pair):
+            return None if pair is None else (pair[0], pair[1] + delta)
+        self.last_ts = None if self.last_ts is None else self.last_ts + delta
+        self.last_full_ts = None if self.last_full_ts is None else self.last_full_ts + delta
+        self.candidate, self.superseded = move(self.candidate), move(self.superseded)
+        self.backward = [move(r) for r in self.backward]
+        self.climbing = [move(r) for r in self.climbing]
+        self.rate.points = [(ts + delta, litres) for ts, litres in self.rate.points]
+        if self.rate.last_tick_ts is not None:
+            self.rate.last_tick_ts += delta
 
     def _bound(self, lpm, dt):
         return lpm * max(0.0, dt) / 60.0 + self.slack_l
@@ -1721,7 +1791,15 @@ class ReadingGate:
 
     def _decide(self, litres, ts):
         if self.last_l is None:
-            return GateDecision(True, "baseline", litres, "first reading")
+            # With nothing to compare against, one misread would become the
+            # total, so ask for a second reading that agrees.
+            c = self.candidate
+            if not self.confirm_baseline:
+                return GateDecision(True, "baseline", litres, "first reading")
+            if (c is not None and self.confirm_min_gap_sec <= ts - c[1] <= self.candidate_ttl_sec
+                    and litres >= c[0] - self.slack_l and self._consistent(c, (litres, ts))):
+                return GateDecision(True, "baseline", litres, "first reading, confirmed")
+            return GateDecision(False, "candidate", None, "first reading needs a confirming one")
         dt = (ts - self.last_ts) if self.last_ts is not None else 0.0
         d = litres - self.last_l
         if d < 0:
@@ -2203,9 +2281,32 @@ class MqttClient:
                              getattr(self.cfg, "mqtt_stale_after_sec", "?"))
         self._publish_availability()
     def _availability(self):
-        return {"availability_topic": self.availability_topic,
-                "payload_available": "online",
-                "payload_not_available": "offline"}
+        """Discovery fields shared by the measurements.
+
+        `expire_after` is HA's own check: every accepted reading republishes
+        the value, so silence means the service hangs while paho's thread
+        still keeps the connection (and "online") alive.
+        """
+        out = {"availability_topic": self.availability_topic,
+               "payload_available": "online",
+               "payload_not_available": "offline"}
+        stale = float(getattr(self.cfg, "mqtt_stale_after_sec", 0) or 0)
+        if stale > 0:
+            slowest = max(getattr(self.cfg, "interval_sec", 0),
+                          getattr(self.cfg, "quiet_interval_sec", 0))
+            out["expire_after"] = int(max(1.5 * stale, 5 * slowest))
+        return out
+    def close(self, timeout=2.0):
+        """Say "offline" and disconnect, so no last will is needed."""
+        try:
+            if self.connected:
+                self.available = False
+                info = self.client.publish(self.availability_topic, "offline", retain=True, qos=1)
+                info.wait_for_publish(timeout)
+            self.client.disconnect()
+            self.client.loop_stop()
+        except Exception as e:
+            self.log.warning(f"MQTT close failed: {e}")
     def discovery(self):
         base = self.cfg.mqtt_main_topic
         pre  = self.cfg.ha_discovery_prefix
@@ -3212,19 +3313,34 @@ def apply_ocr_preprocess(src_path, dst_path, mode):
     return False
 
 
-def _read_capped(r, cap):
-    """Read a streamed response body, raising if it exceeds `cap` bytes."""
+PHOTO_MAX_SEC = 15.0    # hard limit for receiving one image body
+
+
+def _read_capped(r, cap, deadline=None):
+    """Read a streamed response body, raising if it exceeds `cap` bytes or is
+    still arriving at `deadline` (monotonic). The HTTP timeout only bounds the
+    pause between two packets."""
     buf = bytearray()
     try:
         for chunk in r.iter_content(chunk_size=65536):
             buf.extend(chunk)
             if len(buf) > cap:
                 raise ValueError(f"image body exceeds max_image_bytes={cap}")
+            if deadline is not None and time.monotonic() > deadline:
+                raise ValueError(f"image body still arriving after {PHOTO_MAX_SEC:.0f} s")
     finally:
         close = getattr(r, "close", None)
         if close:
             close()
     return bytes(buf)
+
+
+def _never_connected(exc):
+    """True when the request cannot have reached the board."""
+    if isinstance(exc, requests.exceptions.ConnectTimeout):
+        return True
+    reason = getattr(exc.args[0], "reason", None) if exc.args else None
+    return type(reason).__name__ in ("NewConnectionError", "ConnectTimeoutError")
 
 
 def _fetch_jpeg(cfg, session, log, stamp=None):
@@ -3239,57 +3355,116 @@ def _fetch_jpeg(cfg, session, log, stamp=None):
     move this stamp to the end of the transfer without camera timing evidence.
     """
     base = cfg.esp32_base_url.rstrip("/")
+    timeout = (cfg.esp32_connect_timeout_sec, cfg.image_timeout)
     if cfg.esp32_capture_mode != "esphome":
         t_a = time.monotonic()
-        r = session.get(base + "/capture_with_flashlight", timeout=cfg.image_timeout, stream=True)
+        r = session.get(base + "/capture_with_flashlight", timeout=timeout, stream=True)
         r.raise_for_status()
         if stamp is not None:
             stamp["t_frame"] = (t_a + time.monotonic()) / 2.0
-        return _read_capped(r, cfg.max_image_bytes)
+        return _read_capped(r, cfg.max_image_bytes, t_a + PHOTO_MAX_SEC)
     snapshot_url = cfg.esp32_snapshot_url or (base + ":8080/")
+    maybe_lit = True
     try:
-        session.post(base + cfg.esp32_flash_on_path, timeout=cfg.image_timeout).raise_for_status()
+        try:
+            session.post(base + cfg.esp32_flash_on_path, timeout=timeout).raise_for_status()
+        except requests.RequestException as e:
+            maybe_lit = not _never_connected(e)
+            raise
         time.sleep(cfg.esp32_flash_settle_sec)
         for _ in range(cfg.esp32_discard_frames):
-            session.get(snapshot_url, timeout=cfg.image_timeout).raise_for_status()
+            session.get(snapshot_url, timeout=timeout).raise_for_status()
         t_a = time.monotonic()
-        r = session.get(snapshot_url, timeout=cfg.image_timeout, stream=True)
+        r = session.get(snapshot_url, timeout=timeout, stream=True)
         r.raise_for_status()
         if stamp is not None:
             stamp["t_frame"] = (t_a + time.monotonic()) / 2.0
-        return _read_capped(r, cfg.max_image_bytes)
+        return _read_capped(r, cfg.max_image_bytes, t_a + PHOTO_MAX_SEC)
     finally:
-        # Never leave the LEDs on if the snapshot failed. Retry once; never raise.
-        for attempt in (1, 2):
+        # Never leave the LEDs on if the snapshot failed. Retry once; never
+        # raise. Pointless (2 x timeout) when the board was never reached.
+        for attempt in (1, 2) if maybe_lit else ():
             try:
-                session.post(base + cfg.esp32_flash_off_path, timeout=cfg.image_timeout).raise_for_status()
+                session.post(base + cfg.esp32_flash_off_path, timeout=timeout).raise_for_status()
                 break
             except Exception as e:
                 if attempt == 2:
                     log.warning(f"Flash off failed: {e}")
 
 
-def capture_frame(cfg, session, log, stamp=None):
+def needs_image_files(cfg):
+    """Do the OCR helpers read frames by path? The per-digit classifier works
+    on the frame in memory; only Apple Vision needs files."""
+    if cfg.meter_type != "digital" or cfg.digital_ocr_preprocess != "none":
+        return True
+    split = cfg.digital_total_int_digits and cfg.digital_total_frac_digits
+    flow_by_path = bool(cfg.digital_flow_roi) and not cfg.digital_flow_digits
+    return not split or flow_by_path
+
+
+class CameraHealth:
+    """Reachability of the camera: one line when it is lost, one when it returns."""
+
+    def __init__(self, log, clock=time.monotonic):
+        self.log = log
+        self.clock = clock
+        self.lost_at = None
+        self.failures = 0
+        self.error = ""
+
+    @property
+    def reachable(self):
+        return self.lost_at is None
+
+    def ok(self):
+        if self.lost_at is not None:
+            self.log.warning("Camera is back after %.0f s (%d failed photos, last: %s)",
+                             self.clock() - self.lost_at, self.failures, self.error)
+        self.lost_at, self.failures, self.error = None, 0, ""
+
+    def failed(self, exc):
+        self.failures += 1
+        self.error = f"{type(exc).__name__}: {exc}"[:200]
+        if self.lost_at is None:
+            self.lost_at = self.clock()
+            self.log.warning("Capture failed: %s", self.error)
+        else:
+            self.log.debug("Capture failed: %s", self.error)
+
+
+def capture_frame(cfg, session, log, stamp=None, health=None):
     """Fetch + decode one JPEG from the ESP32 camera.
 
     Returns the decoded BGR ndarray on success, or None on HTTP/decode failure.
-    Callers own backoff policy (mechanical retries on the next loop iteration;
-    run_digital_cycle retries within the same cycle).
+    A connection the board dropped (it restarted, or an idle keep-alive) is
+    retried once at once. Callers own backoff policy (mechanical retries on the
+    next loop iteration; run_digital_cycle retries within the same cycle).
     """
     try:
-        content = _fetch_jpeg(cfg, session, log, stamp=stamp)
+        try:
+            content = _fetch_jpeg(cfg, session, log, stamp=stamp)
+        except requests.exceptions.ConnectionError as e:
+            if _never_connected(e):
+                raise
+            content = _fetch_jpeg(cfg, session, log, stamp=stamp)
         if not content:
             raise ValueError("empty image body")
         raw = cv2.imdecode(np.frombuffer(content, np.uint8), cv2.IMREAD_COLOR)
         if raw is None:
             raise ValueError("image decode failed")
-        with open(cfg.image_path, "wb") as f:
-            f.write(content)
+        if needs_image_files(cfg):
+            with open(cfg.image_path, "wb") as f:
+                f.write(content)
         if stamp is not None:
             stamp["jpeg"] = content
     except Exception as e:  # includes cv2.error
-        log.warning(f"Capture failed: {e}")
+        if health is not None:
+            health.failed(e)
+        else:
+            log.warning(f"Capture failed: {e}")
         return None
+    if health is not None:
+        health.ok()
     return raw
 
 
@@ -3359,8 +3534,8 @@ class FrameCorpus:
 class ReadingStats:
     """Hourly counters of reading quality, one INFO line an hour."""
 
-    KEYS = ("cycles", "ok", "parse_failed", "wrong_view", "align_failed", "no_frame",
-            "implausible", "resolved", "verified", "disagreed")
+    KEYS = ("cycles", "ok", "parse_failed", "wrong_view", "align_failed", "dark_frame",
+            "no_frame", "implausible", "resolved", "verified", "disagreed")
 
     def __init__(self):
         self.counts = dict.fromkeys(self.KEYS, 0)
@@ -3408,6 +3583,7 @@ _NO_PHOTO = {
     "gate_detail": None,
     "resolved": False,
     "jpeg": None,
+    "brightness": None,
 }
 
 
@@ -3424,7 +3600,10 @@ def read_digital_frame(cfg, ocr, aligner, frame, log, tag="a1"):
     (total parsed), "align_failed", "wrong_view" or "parse_failed". `tag`
     prefixes the optional debug crops.
     """
-    state = dict(_NO_PHOTO, frame=frame)
+    state = dict(_NO_PHOTO, frame=frame, brightness=round(float(np.mean(frame)), 1))
+    if state["brightness"] < getattr(cfg, "esp32_min_brightness", 0.0):
+        state["reason"] = "dark_frame"      # the flash was off; nothing to align
+        return state
     if aligner is not None:
         aligned_img, _, aligned_ok = aligner.align(frame)
         if not aligned_ok:
@@ -3439,7 +3618,7 @@ def read_digital_frame(cfg, ocr, aligner, frame, log, tag="a1"):
     # helpers get a working copy written here, never the optional debug
     # file (aligned_last.jpg exists only when write_debug_aligned is on).
     ocr_path = cfg.image_path
-    if aligned_ok:
+    if aligned_ok and needs_image_files(cfg):
         ocr_path = cfg.image_path + ".aligned.jpg"
         cv2.imwrite(ocr_path, aligned_img)
     cached_img = aligned_img
@@ -3559,7 +3738,7 @@ def read_digital_frame(cfg, ocr, aligner, frame, log, tag="a1"):
 def run_digital_cycle(cfg, ocr, aligner, session, prev_total, log,
                       sleep=time.sleep, on_attempt=None, prev_ts=None,
                       gate=None, phase=None, clock=time.monotonic, wall=time.time,
-                      corpus=None, stats=None):
+                      corpus=None, stats=None, health=None):
     """Capture + OCR one digital-meter reading, retrying until one is readable.
 
     The LCD auto-cycles between a numeric view and two diagnostic views, so a
@@ -3572,7 +3751,7 @@ def run_digital_cycle(cfg, ocr, aligner, session, prev_total, log,
     Always returns a result dict, never None. The dict has the shape:
         {"success": bool,
          "reason":  "ok" | "wrong_view" | "parse_failed" | "validate_failed"
-                    | "implausible" | "unstable" | "align_failed" | "no_frame",
+                    | "implausible" | "unstable" | "align_failed" | "dark_frame" | "no_frame",
          "frame":   ndarray | None,           # None only when every capture failed
          "aligned_ok": bool,
          "raw_total": str | None,
@@ -3625,7 +3804,8 @@ def run_digital_cycle(cfg, ocr, aligner, session, prev_total, log,
         """One capture → state dict, or None when the camera gave no frame."""
         stamp = {}
         t_start = clock()
-        frame = capture_frame(cfg, session, log, stamp=stamp)
+        frame = (capture_frame(cfg, session, log, stamp=stamp) if health is None
+                 else capture_frame(cfg, session, log, stamp=stamp, health=health))
         if frame is None:
             return None
         t_frame = stamp.get("t_frame", clock())
@@ -3717,8 +3897,8 @@ def run_digital_cycle(cfg, ocr, aligner, session, prev_total, log,
         last = state
         cells = _state_cells(state)
 
-        if label == "align_failed":
-            _keep(state, "align_failed", every_sec=600.0)
+        if label in ("align_failed", "dark_frame"):
+            _keep(state, label, every_sec=600.0)
             _notify(state)
             if not final:
                 sleep(_retry_wait(cfg.digital_retry_delay_sec))
@@ -3820,12 +4000,17 @@ def reset_state(cfg, new_total, log=None):
     meter's counter reads below the old running total and would otherwise trip
     the monotonic / big_jump_guard protections.
 
+    `new_total=None` stores "no total yet": the next readings that agree become
+    the baseline. Storing 0 for a meter that shows 57 m³ would make the gate
+    refuse every reading for a day, because 57 m³ can't have flowed since.
+
     Returns (backup_path_or_None, new_state_dict). Raises ValueError on invalid input.
     """
-    if not math.isfinite(new_total):
-        raise ValueError(f"reset total must be finite, got {new_total!r}")
-    if new_total < 0:
-        raise ValueError(f"reset total must be >= 0, got {new_total!r}")
+    if new_total is not None:
+        if not math.isfinite(new_total):
+            raise ValueError(f"reset total must be finite, got {new_total!r}")
+        if new_total < 0:
+            raise ValueError(f"reset total must be >= 0, got {new_total!r}")
 
     ensure_dir(os.path.dirname(cfg.state_path))
 
@@ -3838,12 +4023,14 @@ def reset_state(cfg, new_total, log=None):
             dst.write(src.read())
 
     new_state = {
-        "total": float(new_total),
-        "ts": time.time(),
+        "total": None if new_total is None else float(new_total),
+        "ts": None if new_total is None else time.time(),
         "meter_type": cfg.meter_type,
         "dial_histories": {},
     }
     save_json(cfg.state_path, new_state)
+    if os.path.exists(cfg.state_path + ".prev"):
+        os.unlink(cfg.state_path + ".prev")     # never fall back to the old meter
 
     msg = (
         f"Reset state.json: total={new_total} at ts={new_state['ts']}. "
@@ -3913,13 +4100,16 @@ def handle_digital_result(cfg, mqttc, gate, stale, result, log, now=None, corpus
                             digits=cells, held_l=prev_l, accepted_l=value_l)
             elif dec.kind == "ok":
                 corpus.save_good(result.get("jpeg"), value_l, ts, cells, value_l != prev_l)
-        save_json(cfg.state_path, {
-            "total": value_l / 1000.0,
-            "total_l": value_l,
-            "ts": ts,
-            "meter_type": cfg.meter_type,
-            "dial_histories": {},
-        })
+        try:
+            save_json(cfg.state_path, {
+                "total": value_l / 1000.0,
+                "total_l": value_l,
+                "ts": ts,
+                "meter_type": cfg.meter_type,
+                "dial_histories": {},
+            })
+        except OSError as e:
+            log.warning("Saving %s failed: %s", cfg.state_path, e)
         stale.mark_fresh(ts)
         mqttc.set_available(True)
     else:
@@ -3941,6 +4131,234 @@ def handle_digital_result(cfg, mqttc, gate, stale, result, log, now=None, corpus
 
 
 EX_CONFIG = 78  # sysexits.h: configuration error
+EX_LOCKED = 75  # sysexits.h: try again later (another copy is running)
+EX_WATCHDOG = 70  # sysexits.h: internal error; launchd restarts the service
+
+
+class ServiceLock:
+    """One service per state file. Held until the process ends."""
+
+    def __init__(self, path):
+        self.path = path
+        self._f = None
+
+    def acquire(self, wait_sec=0.0, sleep=time.sleep):
+        """True when this process owns the lock. `wait_sec` covers a restart,
+        where the old process may still be switching the flash off."""
+        ensure_dir(os.path.dirname(self.path) or ".")
+        self._f = open(self.path, "a")
+        waited = 0.0
+        while True:
+            try:
+                fcntl.flock(self._f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return True
+            except OSError:
+                if waited >= wait_sec:
+                    self._f.close()
+                    self._f = None
+                    return False
+                sleep(0.5)
+                waited += 0.5
+
+
+class Watchdog(threading.Thread):
+    """Ends the process when the main loop stops finishing cycles.
+
+    MQTT runs in paho's own thread, so a hung main loop kept "online" and the
+    last total in Home Assistant for ever. launchd restarts the service.
+    """
+
+    def __init__(self, limit_sec, on_expire, clock=time.monotonic, poll_sec=10.0):
+        super().__init__(name="watchdog", daemon=True)
+        self.limit_sec = float(limit_sec)
+        self.on_expire = on_expire
+        self.clock = clock
+        self.poll_sec = poll_sec
+        self._last = clock()
+        self._halt = threading.Event()
+
+    def beat(self):
+        self._last = self.clock()
+
+    def expired(self):
+        return self.clock() - self._last > self.limit_sec
+
+    def run(self):
+        while not self._halt.wait(self.poll_sec):
+            if self.expired():
+                self.on_expire(self.clock() - self._last)
+                return
+
+    def stop(self):
+        self._halt.set()
+
+
+def _raise_exit(signum, frame):
+    """SIGTERM/SIGINT handler: unwind the main thread through every `finally`
+    (flash off, MQTT goodbye). A second signal must not interrupt that."""
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    raise SystemExit(0)
+
+
+class DigitalService:
+    """The digital meter's loop body: one `step()` is one cycle.
+
+    Everything that touches the outside (camera session, MQTT client, clocks)
+    is passed in, so a simulated day can run in a test.
+    """
+
+    MAX_ERRORS = 10     # consecutive cycles that raised, before giving up
+
+    def __init__(self, cfg, log, mqttc, session, state, ocr=None, aligner=None,
+                 clock=time.monotonic, wall=time.time, sleep=time.sleep):
+        self.cfg, self.log, self.mqttc, self.session = cfg, log, mqttc, session
+        self.ocr, self.aligner = ocr, aligner
+        self.clock, self.wall, self.sleep = clock, wall, sleep
+        self.gate = ReadingGate.from_config(cfg, state.get("total"), state.get("ts"))
+        self.stale = StaleTracker(cfg.mqtt_stale_after_sec, state.get("ts"))
+        self.phase = (ViewPhase(cfg.view_period_sec, cfg.view_numeric_dwell_sec,
+                                margin_sec=cfg.view_margin_sec,
+                                capture_lead_sec=cfg.view_capture_lead_sec,
+                                view_dwells_sec=cfg.view_dwells_sec,
+                                drift_per_sec=cfg.view_drift_per_sec,
+                                drift_decay_observations=cfg.view_drift_decay_observations,
+                                observation_slack_sec=cfg.view_observation_slack_sec)
+                      if cfg.view_sync_enabled else None)
+        self.corpus = FrameCorpus(cfg.corpus_dir, cfg.corpus_max_frames, log)
+        self.stats = ReadingStats()
+        self.health = CameraHealth(log, clock)
+        self.errors = 0
+        self._clock_offset = wall() - clock()
+        self._mode = None
+        self._overlay_key = None
+        self._overlay_at = None
+
+    def interval(self):
+        """Seconds between cycles right now."""
+        cfg = self.cfg
+        quiet = cfg.quiet_hours_enabled and _in_window_local(
+            datetime.fromtimestamp(self.wall()), cfg.quiet_start, cfg.quiet_end)
+        mode, seconds = ("quiet", cfg.quiet_interval_sec) if quiet else ("normal", cfg.interval_sec)
+        if mode != self._mode:
+            self.log.info(f"Sampling mode -> {mode} (interval={seconds}s)")
+            self._mode = mode
+        return seconds
+
+    def _follow_clock(self):
+        offset = self.wall() - self.clock()
+        jump = offset - self._clock_offset
+        self._clock_offset = offset
+        if abs(jump) > 2.0:
+            self.log.warning("The system clock jumped by %+.0f s; adjusting", jump)
+            self.gate.shift_time(jump)
+            if self.stale.last_fresh_ts is not None:
+                self.stale.last_fresh_ts += jump
+
+    def step(self):
+        """Run one cycle. Returns the seconds to wait before the next one.
+
+        One failing cycle is logged and skipped. Many in a row are a lasting
+        fault: raise, so launchd restarts a clean process and the failure shows
+        as "offline" instead of hiding behind the last total.
+        """
+        started = self.clock()
+        interval = self.interval()
+        try:
+            self._follow_clock()
+            self.mqttc.ensure_connection()
+            result = run_digital_cycle(self.cfg, self.ocr, self.aligner, self.session, None,
+                                       self.log, on_attempt=self._overlay, gate=self.gate,
+                                       phase=self.phase, corpus=self.corpus, stats=self.stats,
+                                       health=self.health, clock=self.clock, wall=self.wall,
+                                       sleep=self.sleep)
+            handle_digital_result(self.cfg, self.mqttc, self.gate, self.stale, result, self.log,
+                                  now=self.wall(), corpus=self.corpus)
+            self.errors = 0
+        except Exception:
+            self.errors += 1
+            self.log.exception("Cycle failed (%d in a row)", self.errors)
+            self.mqttc.set_available(not self.stale.is_stale(self.wall()))
+            if self.errors >= self.MAX_ERRORS:
+                self.log.error("Giving up after %d failed cycles; launchd restarts the service",
+                               self.errors)
+                raise
+            return self.cfg.retry_backoff_sec
+        return self._wait(started, interval)
+
+    def _wait(self, started, interval):
+        # A reading that waits for confirmation is worth the fast interval,
+        # also during quiet hours. After an overrun leave a short pause: two
+        # cycles back to back would photograph the same display twice.
+        if self.gate.pending:
+            interval = min(interval, self.cfg.interval_sec)
+        now = self.clock()
+        next_start = max(started + interval, now + min(10.0, interval / 2.0))
+        if self.phase is not None:
+            aligned = self.phase.next_start(next_start) if self.phase.confident() else None
+            next_start = aligned if aligned is not None else self.phase.explore_start(next_start)
+        return max(0.0, next_start - now)
+
+    def _overlay_due(self, state):
+        """The overlay is for eyes: worth sending when something changed."""
+        now = self.clock()
+        key = (state.get("reason"), state.get("litres"))
+        idle = self.cfg.overlay_idle_interval_sec
+        due = (idle <= 0 or key != self._overlay_key or state.get("reason") != "ok"
+               or self._overlay_at is None or now - self._overlay_at >= idle)
+        if due:
+            self._overlay_key, self._overlay_at = key, now
+        return due
+
+    def _overlay(self, state):
+        """Per-attempt callback: draw, save and publish the debug overlay."""
+        cfg = self.cfg
+        sub_img = state.get("frame")
+        if sub_img is None or not (cfg.save_debug_overlays or cfg.overlay_publish_mqtt):
+            return
+        if not self._overlay_due(state):
+            return
+        out_path = None
+        if cfg.save_debug_overlays:
+            ensure_dir(cfg.debug_dir)
+            name = ("overlay_latest.jpg" if cfg.debug_keep_latest_only
+                    else f"overlay_{int(self.wall())}.jpg")
+            out_path = os.path.join(cfg.debug_dir, name)
+        Hi, Wi = sub_img.shape[:2]
+
+        def _abs(roi):
+            return norm_to_abs(roi, Wi, Hi) if roi else None
+
+        # Per-digit ROI lists translated to absolute pixel rects for the
+        # overlay. Each is optional — empty list → None.
+        def _abs_list(rois):
+            return [norm_to_abs(r, Wi, Hi) for r in rois] if rois else None
+
+        split = bool(cfg.digital_total_int_roi) and bool(cfg.digital_total_frac_roi)
+        ov_img = draw_overlays_digital(
+            sub_img, _abs(cfg.digital_total_roi), _abs(cfg.digital_flow_roi),
+            state.get("raw_total"), state.get("raw_flow"),
+            state.get("total"), state.get("flow_m3h"),
+            state.get("aligned_ok", False), cfg,
+            reason=state.get("reason"),
+            out_path=out_path, log=self.log,
+            total_int_roi_abs=_abs(cfg.digital_total_int_roi) if split else None,
+            total_frac_roi_abs=_abs(cfg.digital_total_frac_roi) if split else None,
+            raw_total_int_str=state.get("raw_total_int"),
+            raw_total_frac_str=state.get("raw_total_frac"),
+            total_int_digits_abs=_abs_list(cfg.digital_total_int_digits),
+            total_frac_digits_abs=_abs_list(cfg.digital_total_frac_digits),
+            flow_digits_abs=_abs_list(cfg.digital_flow_digits),
+            total_int_digits_chars=state.get("total_int_digits_list"),
+            total_frac_digits_chars=state.get("total_frac_digits_list"),
+            flow_digits_chars=state.get("flow_digits_list"),
+        )
+        if cfg.overlay_publish_mqtt:
+            topic = cfg.overlay_camera_topic or f"{cfg.mqtt_main_topic}/debug/overlay"
+            ok, buf = cv2.imencode(".jpg", ov_img,
+                                   [int(cv2.IMWRITE_JPEG_QUALITY), int(cfg.overlay_jpeg_quality)])
+            if ok:
+                self.mqttc.publish(topic, buf.tobytes(), retain=True)
 
 
 def main(argv=None):
@@ -3948,10 +4366,12 @@ def main(argv=None):
     parser.add_argument("--config", required=True)
     parser.add_argument("--log")
     parser.add_argument(
-        "--reset-total", type=float, nargs="?", const=0.0, default=None,
+        "--reset-total", type=float, nargs="?", const=math.nan, default=None,
         metavar="VALUE",
-        help="Reset state.json total to VALUE (default 0.0) and exit. "
-             "Use after physical meter replacement; pair with a restart of the LaunchAgent.",
+        help="Forget the saved total and exit; the next readings that agree become the new "
+             "baseline. Use after a physical meter replacement. With VALUE, store that total "
+             "instead. Refuses while the service runs: stop it first, or its next reading "
+             "would undo the reset.",
     )
     parser.add_argument(
         "--check-config", action="store_true",
@@ -3968,6 +4388,13 @@ def main(argv=None):
             raise ConfigError(a.config, problems)
     except ConfigError as e:
         print(f"error: {e}", file=sys.stderr)
+        if a.log and not a.check_config:
+            # launchd restarts us and nobody reads stderr; say it in the log too.
+            try:
+                setup_logging(a.log, 10_000_000, 5)
+                logging.getLogger("watermeter").error("Not starting: %s", e)
+            except OSError:
+                pass
         sys.exit(EX_CONFIG)
     except OSError as e:
         print(f"error: cannot read config {a.config}: {e}", file=sys.stderr)
@@ -3979,16 +4406,25 @@ def main(argv=None):
     setup_logging(a.log or cfg.log_path, cfg.log_max_bytes, cfg.log_backup_count)
     log = logging.getLogger("watermeter")
 
+    lock = ServiceLock(os.path.join(os.path.dirname(cfg.state_path) or ".", "service.lock"))
+    if not lock.acquire(wait_sec=0.0 if a.reset_total is not None else 25.0):
+        msg = (f"another copy of the service holds {lock.path}"
+               + ("; stop it first (launchctl bootout), reset, then start it again"
+                  if a.reset_total is not None else ""))
+        print(f"error: {msg}", file=sys.stderr)
+        log.error("Not starting: %s", msg)
+        sys.exit(EX_LOCKED)
+
     # Reset branch — runs before any network/MQTT/image processing setup.
     if a.reset_total is not None:
         try:
-            reset_state(cfg, a.reset_total, log)
+            reset_state(cfg, None if math.isnan(a.reset_total) else a.reset_total, log)
         except ValueError as e:
             print(f"error: {e}", file=sys.stderr)
             sys.exit(2)
         sys.exit(0)
 
-    log.info("Starting watermeter (alignment)")
+    log.info("Starting watermeter %s (alignment)", VERSION)
     if cfg.meter_type == "digital":
         log.info(
             "Digital config: total_int_roi=%s total_frac_roi=%s total_roi=%s "
@@ -4029,6 +4465,7 @@ def main(argv=None):
         )
         prev_total = None
         prev_ts = None
+        state["total"] = state["ts"] = None
 
     # Restore dial reading histories from state
     dial_histories = state.get("dial_histories", {})
@@ -4046,126 +4483,54 @@ def main(argv=None):
     stale = StaleTracker(cfg.mqtt_stale_after_sec, prev_ts)
     mqttc.available = not stale.is_stale(time.time())
     mqttc.connect()
-    gate = ReadingGate.from_config(cfg, prev_total, prev_ts) if cfg.meter_type == "digital" else None
-    phase = (ViewPhase(cfg.view_period_sec, cfg.view_numeric_dwell_sec,
-                       margin_sec=cfg.view_margin_sec,
-                       capture_lead_sec=cfg.view_capture_lead_sec,
-                       view_dwells_sec=cfg.view_dwells_sec,
-                       drift_per_sec=cfg.view_drift_per_sec,
-                       drift_decay_observations=cfg.view_drift_decay_observations,
-                       observation_slack_sec=cfg.view_observation_slack_sec)
-             if cfg.meter_type == "digital" and cfg.view_sync_enabled else None)
     aligner = Aligner(cfg.align, log) if cfg.align.enabled else None
-    corpus = FrameCorpus(cfg.corpus_dir, cfg.corpus_max_frames, log)
-    stats = ReadingStats()
     session=requests.Session()
-    mode_prev = None
+    signal.signal(signal.SIGTERM, _raise_exit)
+    signal.signal(signal.SIGINT, _raise_exit)
 
+    def _hung(idle_sec):
+        log.error("No finished cycle for %.0f s; stacks follow, restarting", idle_sec)
+        for h in logging.getLogger().handlers:
+            stream = getattr(h, "stream", None)
+            if stream is not None:
+                faulthandler.dump_traceback(file=stream, all_threads=True)
+        bye = threading.Thread(target=mqttc.close, daemon=True)
+        bye.start()
+        bye.join(5.0)           # the MQTT thread may be what hangs
+        os._exit(EX_WATCHDOG)
+
+    watchdog = Watchdog(max(300.0, 3.0 * max(cfg.interval_sec, cfg.quiet_interval_sec)), _hung)
+    watchdog.start()
+    try:
+        if cfg.meter_type == "digital":
+            service = DigitalService(cfg, log, mqttc, session, state, ocr=ocr, aligner=aligner)
+            while True:
+                wait = service.step()
+                watchdog.beat()
+                time.sleep(wait)
+        _run_mechanical(cfg, log, ocr, mqttc, stale, aligner, session, prev_total, prev_ts, watchdog)
+    finally:
+        log.info("Stopping")
+        watchdog.stop()
+        mqttc.close()
+
+
+def _run_mechanical(cfg, log, ocr, mqttc, stale, aligner, session, prev_total, prev_ts, watchdog):
+    """Endless loop for odometer + dial meters."""
+    mode_prev = None
     while True:
+        watchdog.beat()
         t0=time.time()
-        t0_mono=time.monotonic()
-        
-        # Determine target interval based on local time (needed for temporal validation)
         if cfg.quiet_hours_enabled and _in_window_local(datetime.now(), cfg.quiet_start, cfg.quiet_end):
             target_interval = cfg.quiet_interval_sec
             mode = "quiet"
         else:
             target_interval = cfg.interval_sec
             mode = "normal"
-
         if mode != mode_prev:
             log.info(f"Sampling mode -> {mode} (interval={target_interval}s)")
             mode_prev = mode
-        
         mqttc.ensure_connection()
-
-        if cfg.meter_type == "digital":
-            # Per-attempt overlay callback — called inside run_digital_cycle
-            # after every OCR attempt (success or failure). We redraw +
-            # overwrite ~/watermeter/debug/overlay_latest.jpg every attempt
-            # so the debug image reflects the most recent capture instead of
-            # only the final attempt of the cycle. Also re-publishes the
-            # overlay on MQTT so HA's camera entity updates in near-real-time.
-            def _overlay_for_attempt(state):
-                sub_img = state.get("frame")
-                if sub_img is None:
-                    return
-                should_save = cfg.save_debug_overlays
-                should_publish = getattr(cfg, "overlay_publish_mqtt", True)
-                if not (should_save or should_publish):
-                    return
-                out_path = None
-                if should_save:
-                    ensure_dir(cfg.debug_dir)
-                    out_path = (os.path.join(cfg.debug_dir, "overlay_latest.jpg")
-                                if getattr(cfg, "debug_keep_latest_only", True)
-                                else os.path.join(cfg.debug_dir,
-                                                  f"overlay_{int(time.time())}.jpg"))
-                Hi, Wi = sub_img.shape[:2]
-                t_abs = norm_to_abs(cfg.digital_total_roi, Wi, Hi) if cfg.digital_total_roi else None
-                f_abs = norm_to_abs(cfg.digital_flow_roi, Wi, Hi) if cfg.digital_flow_roi else None
-                split = bool(cfg.digital_total_int_roi) and bool(cfg.digital_total_frac_roi)
-                ti_abs = norm_to_abs(cfg.digital_total_int_roi, Wi, Hi) if split else None
-                tf_abs = norm_to_abs(cfg.digital_total_frac_roi, Wi, Hi) if split else None
-                # Per-digit ROI lists translated to absolute pixel rects for
-                # the overlay. Each is optional — empty list → None.
-                def _abs_list(rois):
-                    return [norm_to_abs(r, Wi, Hi) for r in rois] if rois else None
-                ti_digs = _abs_list(cfg.digital_total_int_digits)
-                tf_digs = _abs_list(cfg.digital_total_frac_digits)
-                fl_digs = _abs_list(cfg.digital_flow_digits)
-                ov_img = draw_overlays_digital(
-                    sub_img, t_abs, f_abs,
-                    state.get("raw_total"), state.get("raw_flow"),
-                    state.get("total"), state.get("flow_m3h"),
-                    state.get("aligned_ok", False), cfg,
-                    reason=state.get("reason"),
-                    out_path=out_path, log=log,
-                    total_int_roi_abs=ti_abs, total_frac_roi_abs=tf_abs,
-                    raw_total_int_str=state.get("raw_total_int"),
-                    raw_total_frac_str=state.get("raw_total_frac"),
-                    total_int_digits_abs=ti_digs,
-                    total_frac_digits_abs=tf_digs,
-                    flow_digits_abs=fl_digs,
-                    total_int_digits_chars=state.get("total_int_digits_list"),
-                    total_frac_digits_chars=state.get("total_frac_digits_list"),
-                    flow_digits_chars=state.get("flow_digits_list"),
-                )
-                if should_publish:
-                    topic = getattr(cfg, "overlay_camera_topic",
-                                    f"{cfg.mqtt_main_topic}/debug/overlay")
-                    jpeg_q = int(getattr(cfg, "overlay_jpeg_quality", 85))
-                    ok, buf = cv2.imencode(".jpg", ov_img,
-                                           [int(cv2.IMWRITE_JPEG_QUALITY), jpeg_q])
-                    if ok:
-                        mqttc.publish(topic, buf.tobytes(), retain=True)
-
-            result = run_digital_cycle(cfg, ocr, aligner, session, prev_total, log,
-                                       on_attempt=_overlay_for_attempt,
-                                       prev_ts=prev_ts, gate=gate, phase=phase,
-                                       corpus=corpus, stats=stats)
-            handle_digital_result(cfg, mqttc, gate, stale, result, log, now=time.time(),
-                                  corpus=corpus)
-            if gate.last_l is not None:
-                prev_total = gate.last_l / 1000.0
-                prev_ts = gate.last_ts
-
-            # Overlay drawing lives in the _overlay_for_attempt callback so
-            # each retry attempt refreshes overlay_latest.jpg + MQTT camera.
-
-            # A reading that waits for confirmation is worth the fast interval,
-            # also during quiet hours. After an overrun leave a short pause: two
-            # cycles back to back would photograph the same display twice.
-            if gate.pending:
-                target_interval = min(target_interval, cfg.interval_sec)
-            next_start = max(t0_mono + target_interval,
-                             time.monotonic() + min(10.0, target_interval / 2.0))
-            if phase is not None:
-                aligned_start = phase.next_start(next_start) if phase.confident() else None
-                next_start = (aligned_start if aligned_start is not None
-                              else phase.explore_start(next_start))
-            time.sleep(max(0.0, next_start - time.monotonic()))
-            continue
 
         raw = capture_frame(cfg, session, log)
         if raw is None:

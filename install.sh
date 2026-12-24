@@ -88,9 +88,13 @@ VENV_PYTHON="$VENV_DIR/bin/python3"
 #    runtime data files in cv2/numpy. distpath/workpath/specpath isolate the
 #    build artifacts under build-tmp/ so the repo stays clean.
 echo "[watermeter] Bundling watermeter.py with PyInstaller (this takes ~60s)"
+VERSION="$(git -C "$REPO_DIR" describe --always --dirty 2>/dev/null || echo unknown)"
+echo "VERSION = \"$VERSION\"" > "$BUILD_TMP/_build_info.py"
 "$VENV_DIR/bin/pyinstaller" --clean --noconfirm \
   --onefile \
   --name watermeter \
+  --paths "$BUILD_TMP" \
+  --hidden-import _build_info \
   --collect-all cv2 \
   --collect-all numpy \
   --distpath "$BUILD_TMP/dist" \
@@ -117,13 +121,13 @@ codesign -dvv "$BUILD_TMP/dist/watermeter" 2>&1 | grep -E '(Identifier|Authority
 #    staged binary with --check-config: it proves the bundle starts and that
 #    the live config passes this version's validation. Nothing live changes
 #    if it fails.
-[ -f "$APP_ROOT/config.yaml" ] || cp "$REPO_DIR/config.yaml" "$APP_ROOT/config.yaml"
+[ -f "$APP_ROOT/config.yaml" ] || install -m 0600 "$REPO_DIR/config.yaml" "$APP_ROOT/config.yaml"
 stage_release "$BUILD_TMP/dist/watermeter" "$BUILD_TMP/ocr"
 
 # 6. LaunchAgent. ProgramArguments now points at the binary directly — no
 #    Python invocation at runtime, no dependency on the venv at all (the
 #    venv is kept around only for dev/test convenience).
-cat > "$PLIST" <<PLIST
+cat > "$BIN_DIR/.staged/launchd.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
@@ -138,6 +142,10 @@ cat > "$PLIST" <<PLIST
   <key>KeepAlive</key><true/>
   <key>StandardOutPath</key><string>$APP_ROOT/launch_stdout.log</string>
   <key>StandardErrorPath</key><string>$APP_ROOT/launch_stderr.log</string>
+  <!-- A broken build or config must not unpack 170 MB every 10 s. -->
+  <key>ThrottleInterval</key><integer>60</integer>
+  <!-- On stop the service switches the camera flash off, which can take two HTTP timeouts. -->
+  <key>ExitTimeOut</key><integer>20</integer>
   <key>WorkingDirectory</key><string>$APP_ROOT</string>
 </dict></plist>
 PLIST
@@ -145,9 +153,11 @@ PLIST
 # 7. Swap the staged binaries in (the running ones become *.prev), restart
 #    the service with bootout / bootstrap, and run health gate 2: it must stay
 #    running on one pid for HEALTH_WAIT_SEC. Otherwise *.prev is restored.
+plutil -lint -s "$BIN_DIR/.staged/launchd.plist"
+
 activate_release
 
-echo "[watermeter] Installed."
+echo "[watermeter] Installed version $VERSION."
 echo "[watermeter]   Binary:   $BIN_DIR/watermeter"
 echo "[watermeter]   Config:   $APP_ROOT/config.yaml"
 echo "[watermeter]   Logs:     $LOG_PATH"

@@ -139,7 +139,7 @@ When new code lands in this repo and you've already installed the service on the
 
 > The installer only copies `config.yaml` from the repo if `~/watermeter/config.yaml` is missing — your tuned settings survive. When a release adds new config keys, the service picks them up via `load_config`'s built-in fallbacks; release notes will call out any default changes that matter. A key the release doesn't know (a typo, or one that was removed) makes `--check-config` fail, so the installer stops before it replaces anything; see [docs/CONFIGURATION.md § Validation](./docs/CONFIGURATION.md#validation).
 
-> If the update introduces a schema change your old file doesn't have (e.g. switching from `mechanical` to `digital`), edit `~/watermeter/config.yaml` before step 2, or use `~/watermeter/venv/bin/python3 calibrate.py` for ROI work. When switching meter types, run `~/watermeter/venv/bin/python3 watermeter.py --config ~/watermeter/config.yaml --reset-total 0` once so the guards accept the new baseline.
+> If the update introduces a schema change your old file doesn't have (e.g. switching from `mechanical` to `digital`), edit `~/watermeter/config.yaml` before step 2, or use `~/watermeter/venv/bin/python3 calibrate.py` for ROI work. When switching meter types, run `~/watermeter/venv/bin/python3 watermeter.py --config ~/watermeter/config.yaml --reset-total` once (service stopped) so the next readings become the new baseline.
 
 ---
 
@@ -147,7 +147,7 @@ When new code lands in this repo and you've already installed the service on the
 
 Your config lives at `~/watermeter/config.yaml`. The defaults work for a 640×480-ish frame; adjust ROIs to your meter.
 
-> **For step-by-step configuration, meter-swap, and troubleshooting see [docs/CONFIGURATION.md](./docs/CONFIGURATION.md).** The easiest way to (re)align ROIs to a meter is to run `python3 calibrate.py` — it opens a browser page with your live ESP32 frame where you drag rectangles and save. When the physical meter is replaced, run `python3 watermeter.py --config ~/watermeter/config.yaml --reset-total 0` to clear the running total so the new meter's reading is accepted.
+> **For step-by-step configuration, meter-swap, and troubleshooting see [docs/CONFIGURATION.md](./docs/CONFIGURATION.md).** The easiest way to (re)align ROIs to a meter is to run `python3 calibrate.py` — it opens a browser page with your live ESP32 frame where you drag rectangles and save. When the physical meter is replaced, run `python3 watermeter.py --config ~/watermeter/config.yaml --reset-total` with the service stopped, to forget the old total so the new meter's reading is accepted.
 
 > The YAML below is an **illustrative example** for a different physical meter — the exact ROI coordinates and dial rotations it uses will not match your hardware. The installer seeds `~/watermeter/config.yaml` from [`config.yaml`](./config.yaml) in the repo, which reflects the author's actual meter. Use either as a starting point and tune with the debug overlay.
 
