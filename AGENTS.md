@@ -18,6 +18,7 @@ Entry point: `main()` at [watermeter.py](watermeter.py). The mechanical pipeline
 | [watermeter.py](watermeter.py) | Entry point; re-exports every name of `wtm`, so `import watermeter` keeps working |
 | `wtm/config.py`, `wtm/util.py`, `wtm/parsing.py` | config.yaml (data classes, loading, validation); files, state, logging; LCD text → numbers |
 | `wtm/capture.py`, `wtm/align.py`, `wtm/digits.py` | one lit photo; warp onto the reference; seven-segment classifier |
+| `wtm/glyphs.py`, [tools/build_layout.py](tools/build_layout.py) | geometric digit reader: darkness at 7 fixed positions per digit, margin per cell, `layout.json`; `digital.reader` picks classic / shadow / geometric |
 | `wtm/gate.py`, `wtm/view_phase.py`, `wtm/corpus.py` | acceptance gate, rate, freshness; LCD rotation; saved frames and counters |
 | `wtm/digital.py` | digital meter: `read_digital_frame`, `run_digital_cycle`, `handle_digital_result`, `DigitalService` |
 | `wtm/mqtt_client.py`, `wtm/overlay.py`, `wtm/app.py` | MQTT + discovery; debug pictures; command line, lock, watchdog, main loop |

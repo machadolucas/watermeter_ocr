@@ -75,6 +75,7 @@ The service exits 78 (EX_CONFIG) before logging, MQTT or any network access when
 | `processing.debug_keep_latest_only` | `true` | `true` overwrites a single `overlay_latest.jpg`; `false` timestamps each. |
 | `processing.corpus_dir` | `~/watermeter/corpus` | *(digital)* Raw frames of failed, rejected and corrected readings plus a few good ones, each with a JSON sidecar. Score them with `tools/replay.py`. They show the whole meter face (serial number, QR code): never commit them. |
 | `processing.corpus_max_frames` | `300` | *(digital)* Oldest frames are deleted beyond this. `0` disables the corpus. |
+| `paths.layout_path` | `~/watermeter/layout.json` | *(digital)* Exact place of every digit on the reference photo, written once by `tools/build_layout.py`. |
 | `processing.quiet_hours.*` | off | Reduced sampling window (see below). |
 | `mqtt.host`, `port`, `username`, `password` | — | Broker connection. |
 | `mqtt.topic` | `home/watermeter` | Base topic for published sensor values. |
@@ -107,6 +108,7 @@ The service exits 78 (EX_CONFIG) before logging, MQTT or any network access when
 | `digital.retry_delay_sec` | `5.5` | *(digital)* Delay between retries while the LCD rotation is unknown (no view sync, or not yet confident). Must exceed longest diag-view dwell (5.0 s). |
 | `digital.cycle_budget_sec` | `45` | *(digital)* No new attempts once a cycle has run this long. |
 | `digital.verify_changes` | `true` | *(digital)* Photograph a changed total again at once and accept only photos that agree. A frame taken while the LCD switches digits shows both: 3+4 and 5+7 read as 9. |
+| `digital.reader` | `classic` | *(digital)* `classic`: ink-blob classifier. `shadow`: classic decides, the geometric reader runs beside it and differences are logged and saved. `geometric`: the geometric reader decides. The last two need `layout.json` and also read the meter's flow line. |
 | `digital.view_sync.enabled` | `false` | *(digital)* Time captures to the LCD's numeric view (see "The rotating display"). |
 | `digital.view_sync.period_sec` | `20.0` | *(digital)* View-rotation period. |
 | `digital.view_sync.numeric_dwell_sec` | `11.0` | *(digital)* Length of the numeric window. |

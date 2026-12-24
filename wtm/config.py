@@ -192,6 +192,11 @@ class Config:
     digital_cycle_budget_sec: float = 45.0
     # Photograph a changed total twice; the LCD can be caught between digits.
     digital_verify_changes: bool = True
+    # classic: ink-blob classifier. shadow: classic decides, the geometric reader
+    # (wtm/glyphs.py, needs layout.json) runs beside it and differences are
+    # logged. geometric: the geometric reader decides.
+    digital_reader: str = "classic"
+    layout_path: str = os.path.expanduser("~/watermeter/layout.json")
     # Raw frames of failed / rejected / corrected readings (FrameCorpus). 0 disables.
     corpus_dir: str = os.path.expanduser("~/watermeter/corpus")
     corpus_max_frames: int = 300
@@ -352,6 +357,8 @@ def _build_config(raw)->Config:
         digital_ocr_upscale_factor = int(dig.get("ocr_upscale_factor", 1)),
         digital_save_ocr_crops = bool(dig.get("save_ocr_crops", False)),
         digital_cycle_budget_sec = float(dig.get("cycle_budget_sec", 45.0)),
+        digital_reader = str(dig.get("reader", "classic")).lower(),
+        layout_path = os.path.expanduser(raw.get("paths", {}).get("layout_path", "~/watermeter/layout.json")),
         digital_verify_changes = bool(dig.get("verify_changes", True)),
         corpus_dir = os.path.expanduser(raw.get("processing", {}).get("corpus_dir", "~/watermeter/corpus") or ""),
         corpus_max_frames = int(raw.get("processing", {}).get("corpus_max_frames", 300)),
@@ -414,7 +421,7 @@ _CONFIG_SCHEMA = {
     "mqtt": dict.fromkeys(["host", "port", "username", "password", "topic", "client_id",
                            "ha_discovery_prefix", "availability_topic", "stale_after_sec"]),
     "paths": dict.fromkeys(["state_path", "ocr_bin", "log_path", "log_max_bytes",
-                            "log_backup_count"]),
+                            "log_backup_count", "layout_path"]),
     "alignment": dict.fromkeys(["enabled", "reference_path", "use_mask", "anchor_rois",
                                 "nfeatures", "ratio_test", "min_matches", "ransac_thresh_px",
                                 "max_scale_change", "max_rotation_deg", "warp_mode",
@@ -429,7 +436,7 @@ _CONFIG_SCHEMA = {
                          "min_digits", "ocr_preprocess", "total_int_digit_count",
                          "total_frac_digit_count", "flow_digit_count", "per_digit_inset",
                          "per_digit_auto_detect", "ocr_upscale_factor", "save_ocr_crops",
-                         "cycle_budget_sec", "verify_changes"]),
+                         "cycle_budget_sec", "verify_changes", "reader"]),
         "view_sync": dict.fromkeys(["enabled", "period_sec", "numeric_dwell_sec", "margin_sec",
                                     "capture_lead_sec", "view_dwells_sec", "drift_per_sec",
                                     "drift_decay_observations", "observation_slack_sec"]),
@@ -668,7 +675,7 @@ def _validate_raw(raw):
     c.num("mqtt.stale_after_sec", m.get("stale_after_sec"), lo=0)
 
     pa = sec("paths")
-    for k in ("state_path", "ocr_bin", "log_path"):
+    for k in ("state_path", "ocr_bin", "log_path", "layout_path"):
         c.string(f"paths.{k}", pa.get(k))
     c.num("paths.log_max_bytes", pa.get("log_max_bytes"), lo=1, integer=True)
     c.num("paths.log_backup_count", pa.get("log_backup_count"), lo=0, integer=True)
@@ -712,6 +719,7 @@ def _validate_raw(raw):
     c.num("digital.max_retries", dg.get("max_retries"), lo=0, integer=True)
     c.num("digital.retry_delay_sec", dg.get("retry_delay_sec"), lo=0)
     c.num("digital.min_digits", dg.get("min_digits"), lo=0, integer=True)
+    c.enum("digital.reader", dg.get("reader"), ("classic", "shadow", "geometric"))
     c.enum("digital.ocr_preprocess", dg.get("ocr_preprocess"), ("none", "clahe"))
     for k in ("total_int_digit_count", "total_frac_digit_count", "flow_digit_count"):
         c.num(f"digital.{k}", dg.get(k), lo=0, hi=_MAX_DIGIT_CELLS, integer=True)

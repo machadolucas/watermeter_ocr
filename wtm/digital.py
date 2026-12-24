@@ -15,6 +15,7 @@ from .config import flow_tracked
 from .corpus import FrameCorpus, ReadingStats
 from .digits import is_valid_digital_view, read_region_individual_digits
 from .gate import ReadingGate, StaleTracker, to_litres, validate_digital_reading
+from .glyphs import Layout
 from .overlay import draw_overlays_digital
 from .parsing import parse_digital_flow, parse_digital_total
 from .util import _in_window_local, ensure_dir, norm_to_abs, save_json
@@ -51,7 +52,39 @@ def _state_cells(state):
     return list(i) + list(f) if i and f else []
 
 
-def read_digital_frame(cfg, ocr, aligner, frame, log, tag="a1"):
+def _apply_layout(cfg, layout, state, aligned_img, log):
+    """Run the geometric reader on an aligned frame and merge it into `state`.
+
+    Shadow mode only adds "geo" (and the flow line, which the classic reader
+    can't read reliably); geometric mode also replaces the total's digits.
+    Returns True when the state's digits now come from the geometric reader.
+    """
+    if layout is None or cfg.digital_reader == "classic" or not state["aligned_ok"]:
+        return False
+    if tuple(layout.frame) != (aligned_img.shape[1], aligned_img.shape[0]):
+        return False
+    read = layout.read(aligned_img)
+    total = read["total_int"] + read["total_frac"]
+    state["geo"] = {"total": "".join(c.char or "_" for c in total),
+                    "margins": [round(c.margin, 2) for c in total],
+                    "flow": "".join(c.char or "_" for c in read["flow"]),
+                    "flow_margins": [round(c.margin, 2) for c in read["flow"]]}
+    state["geo_cells"] = total
+    if read["flow"]:
+        chars = [c.char for c in read["flow"]]
+        state["flow_digits_list"] = chars
+        state["raw_flow"] = "".join(chars[:-3]) + "." + "".join(chars[-3:])
+    if cfg.digital_reader != "geometric":
+        return False
+    state["total_int_digits_list"] = [c.char for c in read["total_int"]]
+    state["total_frac_digits_list"] = [c.char for c in read["total_frac"]]
+    state["raw_total_int"] = "".join(state["total_int_digits_list"])
+    state["raw_total_frac"] = "".join(state["total_frac_digits_list"])
+    state["raw_total"] = f"{state['raw_total_int']}.{state['raw_total_frac']}"
+    return True
+
+
+def read_digital_frame(cfg, ocr, aligner, frame, log, tag="a1", layout=None):
     """Align one frame and read its digit cells / lines.
 
     Returns a state dict (see run_digital_cycle) whose "reason" is "numeric"
@@ -180,7 +213,12 @@ def read_digital_frame(cfg, ocr, aligner, frame, log, tag="a1"):
         "total_frac_digits_list": list(per_digit_lists["total_frac"] or []),
         "flow_digits_list": list(per_digit_lists["flow"] or []),
     })
-    if not is_valid_digital_view(raw_total, raw_flow, cfg):
+    if _apply_layout(cfg, layout, state, aligned_img, log):
+        raw_total = state["raw_total"]
+    if layout is not None and state["raw_flow"] is not None:
+        raw_flow, flow_active = state["raw_flow"], True
+    # The view is judged by the total alone when the flow line is a bonus.
+    if not is_valid_digital_view(raw_total, None if "geo" in state else raw_flow, cfg):
         state["reason"] = "wrong_view"
         return state
     total = parse_digital_total(raw_total, cfg.digital_total_regex)
@@ -196,7 +234,7 @@ def read_digital_frame(cfg, ocr, aligner, frame, log, tag="a1"):
 def run_digital_cycle(cfg, ocr, aligner, session, prev_total, log,
                       sleep=time.sleep, on_attempt=None, prev_ts=None,
                       gate=None, phase=None, clock=time.monotonic, wall=time.time,
-                      corpus=None, stats=None, health=None):
+                      corpus=None, stats=None, health=None, layout=None):
     """Capture + OCR one digital-meter reading, retrying until one is readable.
 
     The LCD auto-cycles between a numeric view and two diagnostic views, so a
@@ -258,6 +296,30 @@ def run_digital_cycle(cfg, ocr, aligner, session, prev_total, log,
                         digits=_state_cells(state) or state.get("raw_total"),
                         held_l=gate.last_l if gate is not None else None, **throttle)
 
+    def _compare_readers(state):
+        """Count and keep frames where the two readers differ."""
+        geo, cells = state.get("geo"), _state_cells(state)
+        if geo is None or cfg.digital_reader != "shadow" or state["reason"] == "wrong_view":
+            return
+        classic = "".join(c or "_" for c in cells)
+        if stats is not None:
+            stats.margin(state["geo_cells"])
+        pairs = list(zip(classic, geo["total"]))
+        if any(a != b and "_" not in (a, b) for a, b in pairs):
+            _count("readers_differ")
+            log.warning("Readers differ: classic=%s geometric=%s margins=%s",
+                        classic, geo["total"], geo["margins"])
+            state["_differ"] = True
+        elif "_" in classic and "_" not in geo["total"]:
+            _count("only_geometric")
+        elif "_" in geo["total"] and "_" not in classic:
+            _count("only_classic")
+            log.info("Only the classic reader read %s: geometric=%s margins=%s",
+                     classic, geo["total"], geo["margins"])
+            state["_differ"] = True
+        elif "_" not in classic:
+            _count("readers_agree")
+
     def _photo(tag):
         """One capture → state dict, or None when the camera gave no frame."""
         stamp = {}
@@ -268,9 +330,12 @@ def run_digital_cycle(cfg, ocr, aligner, session, prev_total, log,
             return None
         t_frame = stamp.get("t_frame", clock())
         ts = wall() - (clock() - t_frame)
-        state = read_digital_frame(cfg, ocr, aligner, frame, log, tag)
+        state = read_digital_frame(cfg, ocr, aligner, frame, log, tag, layout=layout)
+        _compare_readers(state)
         state.update({"t_frame": t_frame, "ts": ts, "jpeg": stamp.get("jpeg")})
         state["_lead"] = t_frame - t_start if "t_frame" in stamp else None
+        if state.pop("_differ", False):
+            _keep(state, "readers_differ", geo=state["geo"], every_sec=30.0)
         return state
 
     immediate_retry_used = False
@@ -340,6 +405,7 @@ def run_digital_cycle(cfg, ocr, aligner, session, prev_total, log,
         if stats is not None:
             stats.summary(clock(), log)
         result.pop("_lead", None)
+        result.pop("geo_cells", None)
         return result
 
     best_partial = None
@@ -497,8 +563,9 @@ def handle_digital_result(cfg, mqttc, gate, stale, result, log, now=None, corpus
                     "Publish (%s): total=%.3f m³ — %s", dec.kind, value_l / 1000.0, dec.detail)
         elif prev_l is None or value_l != prev_l:
             delta = "baseline" if prev_l is None else f"Δ{(value_l - prev_l) / 1000.0:+.3f}"
-            log.info("Publish: total=%.3f m³ rate=%.3f L/min (%s)%s", value_l / 1000.0, rate_lpm,
-                     delta, " resolved from " + _fmt_digits(result) if dec.kind == "resolved" else "")
+            log.info("Publish: total=%.3f m³ rate=%.3f L/min (%s)%s%s", value_l / 1000.0, rate_lpm,
+                     delta, "" if flow_m3h is None else f" lcd_flow={flow_m3h * 1000 / 60:.1f} L/min",
+                     " resolved from " + _fmt_digits(result) if dec.kind == "resolved" else "")
         else:
             log.debug("Publish (steady): total=%.3f m³", value_l / 1000.0)
         if corpus is not None:
@@ -564,6 +631,14 @@ class DigitalService:
         self.corpus = FrameCorpus(cfg.corpus_dir, cfg.corpus_max_frames, log)
         self.stats = ReadingStats()
         self.health = CameraHealth(log, clock)
+        self.layout = None
+        if cfg.digital_reader != "classic":
+            try:
+                self.layout = Layout.load(cfg.layout_path)
+            except (OSError, ValueError, KeyError, TypeError) as e:
+                log.error("Geometric reader off, no usable layout: %s", e)
+            else:
+                mqttc.flow_from_layout = bool(self.layout.glyphs["flow"])
         self.errors = 0
         self._clock_offset = wall() - clock()
         self._mode = None
@@ -606,7 +681,7 @@ class DigitalService:
             result = run_digital_cycle(self.cfg, self.ocr, self.aligner, self.session, None,
                                        self.log, on_attempt=self._overlay, gate=self.gate,
                                        phase=self.phase, corpus=self.corpus, stats=self.stats,
-                                       health=self.health, clock=self.clock, wall=self.wall,
+                                       health=self.health, layout=self.layout, clock=self.clock, wall=self.wall,
                                        sleep=self.sleep)
             handle_digital_result(self.cfg, self.mqttc, self.gate, self.stale, result, self.log,
                                   now=self.wall(), corpus=self.corpus)

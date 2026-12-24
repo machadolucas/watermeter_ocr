@@ -276,7 +276,6 @@ def main(argv=None):
     # restart comes back "online" at once and a long-dead one stays "offline".
     stale = StaleTracker(cfg.mqtt_stale_after_sec, prev_ts)
     mqttc.available = not stale.is_stale(time.time())
-    mqttc.connect()
     aligner = Aligner(cfg.align, log) if cfg.align.enabled else None
     session=requests.Session()
     signal.signal(signal.SIGTERM, _raise_exit)
@@ -298,10 +297,12 @@ def main(argv=None):
     try:
         if cfg.meter_type == "digital":
             service = DigitalService(cfg, log, mqttc, session, state, ocr=ocr, aligner=aligner)
+            mqttc.connect()     # after the service: it decides which entities exist
             while True:
                 wait = service.step()
                 watchdog.beat()
                 time.sleep(wait)
+        mqttc.connect()
         _run_mechanical(cfg, log, ocr, mqttc, stale, aligner, session, prev_total, prev_ts, watchdog)
     finally:
         log.info("Stopping")

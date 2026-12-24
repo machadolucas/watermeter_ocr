@@ -31,6 +31,7 @@ class MqttClient:
         self.availability_topic = (getattr(cfg, "mqtt_availability_topic", "")
                                    or f"{cfg.mqtt_main_topic}/status")
         self.available = False
+        self.flow_from_layout = False   # the geometric reader reads the flow line
         try:
             self.client.will_set(self.availability_topic, "offline", qos=1, retain=True)
             self.client.reconnect_delay_set(min_delay=1, max_delay=60)
@@ -169,7 +170,7 @@ class MqttClient:
         # some installs capture only the total line because of flash glare.
         digital_flow_tracked = (
             getattr(self.cfg, "meter_type", "mechanical") == "digital"
-            and flow_tracked(self.cfg)
+            and (flow_tracked(self.cfg) or self.flow_from_layout)
         )
         if digital_flow_tracked:
             flow_m3h = {

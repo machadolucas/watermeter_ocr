@@ -75,12 +75,19 @@ class ReadingStats:
     """Hourly counters of reading quality, one INFO line an hour."""
 
     KEYS = ("cycles", "ok", "parse_failed", "wrong_view", "align_failed", "dark_frame",
-            "no_frame", "implausible", "resolved", "verified", "disagreed")
+            "no_frame", "implausible", "resolved", "verified", "disagreed",
+            "readers_agree", "readers_differ", "only_classic", "only_geometric")
 
     def __init__(self):
         self.counts = dict.fromkeys(self.KEYS, 0)
         self.blank_cells = {}
         self.since = None
+        self.margins = {}       # cell number -> lowest margin this hour (geometric reader)
+        self.last_margins = {}  # the finished hour, for diagnostics
+
+    def margin(self, cells):
+        for i, c in enumerate(cells):
+            self.margins[i + 1] = min(self.margins.get(i + 1, 9.0), c.margin)
 
     def add(self, key):
         self.counts[key] = self.counts.get(key, 0) + 1
@@ -98,6 +105,10 @@ class ReadingStats:
         log.info("Reading hourly %s blank_cells=%s",
                  " ".join(f"{k}={v}" for k, v in self.counts.items()),
                  ",".join(f"{c}:{n}" for c, n in sorted(self.blank_cells.items())) or "none")
+        if self.margins:
+            log.info("Geometric reader hourly lowest margins %s",
+                     " ".join(f"{c}:{m:.2f}" for c, m in sorted(self.margins.items())))
         self.counts = dict.fromkeys(self.KEYS, 0)
         self.blank_cells = {}
+        self.last_margins, self.margins = self.margins, {}
         self.since = now

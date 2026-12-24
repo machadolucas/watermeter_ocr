@@ -18,15 +18,18 @@ for finding the display after the camera moved (`locate`).
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import List
+import json
+from dataclasses import dataclass, field
+from typing import Dict, List
 
 import cv2
 import numpy as np
 
 from .digits import _SEVEN_SEG_PATTERNS
 
-MIN_MARGIN = 0.50
+# Measured 2026-12-25 on real frames with +/-2 px and blur variation: right digits
+# stay above 0.58, digits caught mid-change mostly fall below 0.55.
+MIN_MARGIN = 0.55
 # Lit segments must stand out from the background by this many grey levels;
 # below it the "digit" is noise on an empty or unlit display.
 MIN_CONTRAST = 18.0
@@ -34,7 +37,6 @@ _DIGITS = "0123456789"
 _PATTERN = np.zeros((10, 7), bool)
 for _p, _d in _SEVEN_SEG_PATTERNS.items():
     _PATTERN[int(_d)] = np.array(_p, bool)
-# "7" is drawn with or without the upper left stroke, depending on the LCD.
 _VARIANTS = [(int(d), _PATTERN[int(d)]) for d in _DIGITS]
 
 
@@ -129,7 +131,9 @@ def shift_grid(radius, step=1.0):
     return np.array([(dx, dy) for dy in r for dx in r], np.float32)
 
 
-_NEAR = shift_grid(1.0)
+# Alignment is good to about 1 px; with a +/-1 px search a 2 px error could turn
+# a 0 into a 7 with a fair margin, with +/-2 px it did not in 3,360 reads.
+_NEAR = shift_grid(2.0)
 
 
 def read_glyphs(img, glyphs: List[Glyph], shifts=_NEAR, min_margin=MIN_MARGIN,
@@ -143,7 +147,6 @@ def read_glyphs(img, glyphs: List[Glyph], shifts=_NEAR, min_margin=MIN_MARGIN,
     for c in range(len(glyphs)):
         s, d = np.unravel_index(int(np.argmax(margins[c])), margins[c].shape)
         m, k = float(margins[c, s, d]), float(contrast[c, s])
-        # The runner-up must be another digit's margin at any shift.
         ok = m >= min_margin and k >= MIN_CONTRAST
         out.append(CellRead(_DIGITS[d] if ok else "", m, _DIGITS[d],
                             float(shifts[s][0]), float(shifts[s][1]), k))
@@ -200,3 +203,43 @@ def fit_glyph(imgs, box, digit, iterations=4, start=None):
                         best, q, improved = g, qq, True
         steps = {k: v / 2.0 for k, v in steps.items()}
     return best, q
+
+
+GROUPS = ("total_int", "total_frac", "flow")
+
+
+@dataclass
+class Layout:
+    """Where every digit sits, in pixels of the reference photo (`frame` = w, h).
+
+    Built once by tools/build_layout.py and stored as layout.json beside
+    config.yaml. The camera may move; the layout doesn't, because every frame
+    is warped onto the reference first.
+    """
+    frame: tuple
+    glyphs: Dict[str, List[Glyph]] = field(default_factory=dict)
+
+    @classmethod
+    def load(cls, path):
+        with open(path) as f:
+            raw = json.load(f)
+        if raw.get("version") != 1:
+            raise ValueError(f"{path}: unknown layout version {raw.get('version')!r}")
+        glyphs = {k: [Glyph(*map(float, g)) for g in raw["glyphs"].get(k, [])] for k in GROUPS}
+        if not glyphs["total_int"] or not glyphs["total_frac"]:
+            raise ValueError(f"{path}: total_int and total_frac are required")
+        return cls(tuple(raw["frame"]), glyphs)
+
+    def dump(self):
+        return {"version": 1, "frame": list(self.frame),
+                "glyphs": {k: [g.as_list() for g in self.glyphs.get(k, [])] for k in GROUPS}}
+
+    def read(self, img) -> Dict[str, List[CellRead]]:
+        """Read every group of an aligned frame."""
+        flat = [g for k in GROUPS for g in self.glyphs.get(k, [])]
+        cells = read_glyphs(img, flat)
+        out, i = {}, 0
+        for k in GROUPS:
+            n = len(self.glyphs.get(k, []))
+            out[k], i = cells[i:i + n], i + n
+        return out

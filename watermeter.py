@@ -114,6 +114,12 @@ from wtm.digital import (  # noqa: F401
     handle_digital_result,
     DigitalService,
 )
+from wtm.glyphs import (  # noqa: F401
+    Glyph,
+    Layout,
+    fit_glyph,
+    read_glyphs,
+)
 from wtm.mechanical import (  # noqa: F401
     circular_blend,
     circular_dist,
