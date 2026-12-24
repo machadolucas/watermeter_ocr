@@ -22,6 +22,7 @@ Entry point: `main()` at [watermeter.py](watermeter.py). The mechanical pipeline
 | `wtm/locate.py`, `wtm/relocate.py` | self-alignment: find the display on a raw frame; decide, adopt and remember a camera position. `tests/meter_scene.py` draws a meter with a movable camera |
 | `wtm/gate.py`, `wtm/view_phase.py`, `wtm/corpus.py` | acceptance gate, rate, freshness; LCD rotation; saved frames and counters |
 | `wtm/digital.py` | digital meter: `read_digital_frame`, `run_digital_cycle`, `handle_digital_result`, `DigitalService` |
+| `wtm/ha_device.py`, `wtm/leak.py` | HA device discovery, hand-over from the old topics, commands; leak signals from pauses between litres |
 | `wtm/mqtt_client.py`, `wtm/overlay.py`, `wtm/app.py` | MQTT + discovery; debug pictures; command line, lock, watchdog, main loop |
 | `wtm/mechanical.py`, `wtm/vision.py` | odometer + dial meters; Apple Vision (`bin/ocr`) and the modes that need it. Nothing else depends on them |
 | [tools/replay.py](tools/replay.py) | Score saved frames, or replay a log through the gate |
@@ -195,6 +196,9 @@ Tests patch a function where it is used, not on the facade: `patch.object(wtm.di
 - `ServiceLock` (`service.lock` beside `state.json`): one copy per state file. A foreground run and `--reset-total` need the LaunchAgent stopped.
 - `save_json` fsyncs, renames and keeps `state.json.prev`; `load_state` falls back to it and clamps a future timestamp. A clock jump while running is handled by `ReadingGate.shift_time`.
 - The per-digit path writes no image files (`needs_image_files`); only Vision reads frames by path.
+- Commands from HA arrive on `{topic}/cmd/<name>` in paho's thread, go into `MqttClient.commands` and run in the main loop (`DigitalService.wait`), so they never race with a photo. Retained commands are ignored.
+- `last_reset` goes into discovery only after "New meter installed" / `--reset-total`. HA counts the whole reading as new use when `last_reset` first appears or changes.
+- A water history shows when a house is empty, and a full photo shows the meter's serial number: neither belongs in this public repo. `tests/test_leak.py` takes a private file through `WATERMETER_HISTORY`.
 - Release gate 3 (`release.sh`): if the old build was reading the meter, the new one must accept a reading within 5 min, or everything, plist included, rolls back. The build's git version is logged at start. A rollback also restores the config the old build ran with, but only if that build rejects the current one. The running service logs unknown settings and ignores them; `--check-config` and the installer stay strict.
 - `CameraHealth.is_repeat`: byte-identical photos count as no photo. A frozen picture would otherwise look like a healthy meter with no water use.
 - After a real camera move (`aligner.elsewhere`: more than 15 px from the reference) the geometric reader supplies the total, whatever `digital.reader` says. `state["doubtful"]` marks a photo the classic reader read differently; `ReadingGate.evaluate(doubtful=True)` never lowers the total on it. Without this a reflection at the new place made the classic reader rebaseline 1000 L too low.

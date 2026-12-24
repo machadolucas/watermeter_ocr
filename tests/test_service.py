@@ -81,7 +81,7 @@ def test_first_total_needs_a_second_reading_that_agrees():
 
 class _Mqtt:
     def __init__(self):
-        self.msgs, self.available = [], True
+        self.msgs, self.available, self.device = [], True, None
 
     def publish(self, t, p, retain=False, qos=0):
         self.msgs.append((t, p))

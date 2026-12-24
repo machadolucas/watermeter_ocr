@@ -93,6 +93,7 @@ class Config:
     mqtt_main_topic:str="home/watermeter"; mqtt_client_id:str="water-ocr-mac"
     ha_discovery_prefix:str="homeassistant"
     mqtt_availability_topic:str=""   # "" -> <mqtt_main_topic>/status
+    mqtt_discovery:str="components"   # or "device": one device message (wtm/ha_device.py)
     mqtt_stale_after_sec:float=600.0  # 0 disables staleness -> offline
     dials:List[DialConfig]=field(default_factory=list)
     ocr_bin:str=os.path.expanduser("~/watermeter/bin/ocr")
@@ -117,6 +118,11 @@ class Config:
     quiet_start: str = "00:00"
     quiet_end: str = "07:00"
     quiet_interval_sec: int = 60
+    # Sample by use: interval_sec while water runs and for active_for_sec after
+    # the last litre, idle_interval_sec otherwise. Replaces quiet hours.
+    by_use: bool = False
+    idle_interval_sec: float = 60.0
+    active_for_sec: float = 300.0
     # Auto-centering options
     auto_center_dials: bool = True
     center_smoothing_alpha: float = 0.3  # EMA smoothing for center adjustments
@@ -266,6 +272,7 @@ def _build_config(raw)->Config:
     ov = raw.get("overlay", {})
     topic_default = raw.get("mqtt", {}).get("topic", "home/watermeter")
     qh = raw.get("processing", {}).get("quiet_hours", {})
+    bu = raw.get("processing", {}).get("by_use", {}) or {}
     ac = raw.get("auto_centering", {})
     meter = raw.get("meter", {})
     dig = raw.get("digital", {})
@@ -316,6 +323,7 @@ def _build_config(raw)->Config:
         mqtt_client_id=raw.get("mqtt",{}).get("client_id","water-ocr-mac"),
         ha_discovery_prefix=raw.get("mqtt",{}).get("ha_discovery_prefix","homeassistant"),
         mqtt_availability_topic=str(raw.get("mqtt",{}).get("availability_topic","") or ""),
+        mqtt_discovery=str(raw.get("mqtt",{}).get("discovery","components")).lower(),
         mqtt_stale_after_sec=float(raw.get("mqtt",{}).get("stale_after_sec",600.0)),
         dials=dials,
         ocr_bin=os.path.expanduser(raw.get("paths",{}).get("ocr_bin","~/watermeter/bin/ocr")),
@@ -338,6 +346,9 @@ def _build_config(raw)->Config:
         quiet_start         = qh.get("start",  "00:00"),
         quiet_end           = qh.get("end",    "07:00"),
         quiet_interval_sec  = qh.get("interval_sec", 60),
+        by_use = bool(bu.get("enabled", False)),
+        idle_interval_sec = float(bu.get("idle_interval_sec", 60)),
+        active_for_sec = float(bu.get("active_for_sec", 300)),
         auto_center_dials = ac.get("enabled", True),
         center_smoothing_alpha = ac.get("smoothing_alpha", 0.3),
         min_confidence_threshold = ac.get("min_confidence_threshold", 0.4),
@@ -409,6 +420,7 @@ _CONFIG_SCHEMA = {
                          "max_image_bytes", "save_debug_overlays", "debug_dir",
                          "debug_keep_latest_only", "corpus_dir", "corpus_max_frames"]),
         "quiet_hours": dict.fromkeys(["enabled", "start", "end", "interval_sec"]),
+        "by_use": dict.fromkeys(["enabled", "idle_interval_sec", "active_for_sec"]),
     },
     "digits": dict.fromkeys(["count", "per_digit_inset", "rolling_threshold_up",
                              "rolling_threshold_down"]),
@@ -424,7 +436,8 @@ _CONFIG_SCHEMA = {
                                "candidate_ttl_sec", "rebaseline_count", "rebaseline_min_span_sec",
                                "burst_max_lpm"]),
     "mqtt": dict.fromkeys(["host", "port", "username", "password", "topic", "client_id",
-                           "ha_discovery_prefix", "availability_topic", "stale_after_sec"]),
+                           "ha_discovery_prefix", "availability_topic", "stale_after_sec",
+                           "discovery"]),
     "paths": dict.fromkeys(["state_path", "ocr_bin", "log_path", "log_max_bytes",
                             "log_backup_count", "layout_path", "pose_dir"]),
     "alignment": dict.fromkeys(["enabled", "reference_path", "use_mask", "anchor_rois",
@@ -595,6 +608,10 @@ def _validate_raw(raw):
     for k in ("save_debug_overlays", "debug_keep_latest_only"):
         c.boolean(f"processing.{k}", p.get(k))
     q = sec("processing", "quiet_hours")
+    bu = sec("processing", "by_use")
+    c.boolean("processing.by_use.enabled", bu.get("enabled"))
+    c.num("processing.by_use.idle_interval_sec", bu.get("idle_interval_sec"), lo=1)
+    c.num("processing.by_use.active_for_sec", bu.get("active_for_sec"), lo=0)
     c.boolean("processing.quiet_hours.enabled", q.get("enabled"))
     c.num("processing.quiet_hours.interval_sec", q.get("interval_sec"), lo=0, lo_open=True)
     for k in ("start", "end"):
@@ -677,6 +694,7 @@ def _validate_raw(raw):
             c.add(f"mqtt.{k}", "must be a string or null", show=False)  # never echo secrets
     for k in ("topic", "client_id", "ha_discovery_prefix", "availability_topic"):
         c.string(f"mqtt.{k}", m.get(k), allow_none=(k == "availability_topic"))
+    c.enum("mqtt.discovery", m.get("discovery"), ("components", "device"))
     c.num("mqtt.stale_after_sec", m.get("stale_after_sec"), lo=0)
 
     pa = sec("paths")

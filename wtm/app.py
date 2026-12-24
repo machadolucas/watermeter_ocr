@@ -11,7 +11,7 @@ import signal
 import sys
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 
 import cv2
 import numpy as np
@@ -22,10 +22,11 @@ from .config import ConfigError, load_config, runtime_config_problems
 from .digital import DigitalService
 from .gate import StaleTracker
 from .glyphs import Layout
+from .ha_device import HaDevice
 from .locate import Locator
 from .mechanical import _run_mechanical
 from .mqtt_client import MqttClient
-from .util import ensure_dir, load_state, save_json, setup_logging
+from .util import ensure_dir, load_state, replace_state, setup_logging
 from .vision import VisionOCR
 
 try:
@@ -52,25 +53,16 @@ def reset_state(cfg, new_total, log=None):
         if new_total < 0:
             raise ValueError(f"reset total must be >= 0, got {new_total!r}")
 
-    ensure_dir(os.path.dirname(cfg.state_path))
-
-    backup_path = None
-    if os.path.exists(cfg.state_path):
-        ts = datetime.now().strftime("%Y%m%dT%H%M%S")
-        backup_path = f"{cfg.state_path}.bak.{ts}"
-        # Atomic enough for our purposes — state.json is ~200 bytes.
-        with open(cfg.state_path, "rb") as src, open(backup_path, "wb") as dst:
-            dst.write(src.read())
-
     new_state = {
         "total": None if new_total is None else float(new_total),
         "ts": None if new_total is None else time.time(),
         "meter_type": cfg.meter_type,
         "dial_histories": {},
     }
-    save_json(cfg.state_path, new_state)
-    if os.path.exists(cfg.state_path + ".prev"):
-        os.unlink(cfg.state_path + ".prev")     # never fall back to the old meter
+    if new_total is None:
+        # Tells HA (last_reset) that the new meter's reading isn't new use on top.
+        new_state["meter_since"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    backup_path = replace_state(cfg.state_path, new_state)
 
     msg = (
         f"Reset state.json: total={new_total} at ts={new_state['ts']}. "
@@ -337,11 +329,16 @@ def main(argv=None):
     try:
         if cfg.meter_type == "digital":
             service = DigitalService(cfg, log, mqttc, session, state, ocr=ocr, aligner=aligner)
+            marker = os.path.join(os.path.dirname(cfg.state_path) or ".", "discovery.json")
+            device = HaDevice(cfg, mqttc, log, VERSION, marker, service.features(),
+                              meter_since=service.meter_since)
+            if cfg.mqtt_discovery == "device" or device.told() == "device":
+                mqttc.device = device
             mqttc.connect()     # after the service: it decides which entities exist
             while True:
                 wait = service.step()
                 watchdog.beat()
-                time.sleep(wait)
+                service.wait(wait)
         mqttc.connect()
         _run_mechanical(cfg, log, ocr, mqttc, stale, aligner, session, prev_total, prev_ts, watchdog)
     finally:

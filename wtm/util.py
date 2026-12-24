@@ -43,6 +43,21 @@ def setup_logging(path, max_bytes, backup_count):
     return h
 
 
+def replace_state(path, obj):
+    """Deliberately start over: keep `<path>.bak.<time>`, write the new state and
+    leave no `.prev` to fall back to. Returns the backup's path or None."""
+    ensure_dir(os.path.dirname(path) or ".")
+    backup = None
+    if os.path.exists(path):
+        backup = f"{path}.bak.{datetime.now().strftime('%Y%m%dT%H%M%S')}"
+        with open(path, "rb") as src, open(backup, "wb") as dst:
+            dst.write(src.read())
+    save_json(path, obj)
+    if os.path.exists(path + ".prev"):
+        os.unlink(path + ".prev")
+    return backup
+
+
 def load_state(path, log, now=None):
     """Load state.json defensively; always returns a dict with the four keys.
 
@@ -79,6 +94,8 @@ def load_state(path, log, now=None):
                     out["ts"] - now)
         out["ts"] = now
     out["meter_type"] = raw.get("meter_type")
+    if isinstance(raw.get("meter_since"), str):
+        out["meter_since"] = raw["meter_since"]
     dh = raw.get("dial_histories")
     out["dial_histories"] = dh if isinstance(dh, dict) else {}
     return out

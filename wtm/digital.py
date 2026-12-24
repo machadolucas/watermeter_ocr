@@ -5,7 +5,9 @@ import json
 import logging
 import math
 import os
+import queue
 import time
+from collections import deque
 from datetime import datetime, timezone
 
 import cv2
@@ -17,11 +19,13 @@ from .corpus import FrameCorpus, ReadingStats
 from .digits import is_valid_digital_view, read_region_individual_digits
 from .gate import ReadingGate, StaleTracker, to_litres, validate_digital_reading
 from .glyphs import Layout
+from .ha_device import STATUS
+from .leak import LeakWatch
 from .locate import Locator
 from .overlay import draw_overlays_digital
 from .parsing import parse_digital_flow, parse_digital_total
 from .relocate import Relocator
-from .util import _in_window_local, ensure_dir, norm_to_abs, save_json
+from .util import _in_window_local, ensure_dir, norm_to_abs, replace_state, save_json
 from .view_phase import ViewPhase
 from .vision import apply_ocr_preprocess, read_region_per_digit
 
@@ -437,6 +441,7 @@ def run_digital_cycle(cfg, ocr, aligner, session, prev_total, log,
             continue
 
         label = state["reason"]
+        state["attempt"] = attempt + 1
         if phase is not None:
             if attempt == 0:
                 phase.first_attempt(state["t_frame"], label, start_source, log)
@@ -496,6 +501,7 @@ def run_digital_cycle(cfg, ocr, aligner, session, prev_total, log,
             if (getattr(cfg, "digital_verify_changes", True) and gate.last_l is not None
                     and state["litres"] != gate.last_l):
                 state, agreed = _verify(state)
+                state["attempt"] = attempt + 1
                 last = state
                 if agreed is not None:
                     _count("verified")
@@ -539,7 +545,8 @@ def _fmt_digits(result):
     return repr(result.get("raw_total"))
 
 
-def handle_digital_result(cfg, mqttc, gate, stale, result, log, now=None, corpus=None):
+def handle_digital_result(cfg, mqttc, gate, stale, result, log, now=None, corpus=None,
+                          meter_since=None):
     """Publish / persist / mark availability for one digital cycle.
 
     Runs the gate's (state-changing) evaluation on the cycle's reading when
@@ -596,6 +603,7 @@ def handle_digital_result(cfg, mqttc, gate, stale, result, log, now=None, corpus
                 "ts": ts,
                 "meter_type": cfg.meter_type,
                 "dial_histories": {},
+                **({"meter_since": meter_since} if meter_since else {}),
             })
         except OSError as e:
             log.warning("Saving %s failed: %s", cfg.state_path, e)
@@ -646,6 +654,13 @@ class DigitalService:
         self.corpus = FrameCorpus(cfg.corpus_dir, cfg.corpus_max_frames, log)
         self.stats = ReadingStats()
         self.health = CameraHealth(log, clock)
+        folder = os.path.dirname(cfg.state_path) or "."
+        self.leak = LeakWatch(os.path.join(folder, "leak.json"), log)
+        self.meter_since = state.get("meter_since")
+        self.outcomes = deque(maxlen=180)       # (gave a reading, first photo readable) per cycle
+        self.failing = 0
+        self.paused_until = None
+        self._reported = None                   # last_reading as published
         self.layout = None
         self.relocator = None
         if cfg.digital_reader != "classic" or cfg.auto_locate:
@@ -666,6 +681,101 @@ class DigitalService:
         self._mode = None
         self._overlay_key = None
         self._overlay_at = None
+
+    # -- Home Assistant: states and commands ---------------------------------
+
+    def features(self):
+        """What the device can offer with this configuration."""
+        out = []
+        if self.layout is not None and self.cfg.digital_reader != "classic":
+            out += ["margin"] + (["flow"] if self.layout.glyphs["flow"] else [])
+        if self.relocator is not None:
+            out.append("alignment")
+        if self.cfg.overlay_publish_mqtt:
+            out.append("overlay")
+        return out
+
+    def _count_cycle(self, result, dec):
+        got = dec is not None and dec.accepted
+        self.outcomes.append((got, got and result.get("attempt") == 1))
+        self.failing = 0 if got else self.failing + 1
+
+    def publish_diagnostics(self, result=None, dec=None):
+        now = self.wall()
+        # One odd cycle is normal; name a problem from the second on.
+        if self.paused_until is not None:
+            status = "paused"
+        elif self.failing < 2:
+            status = "ok" if self.stale.last_fresh_ts is not None else "starting"
+        else:
+            status = dec.kind if dec is not None and not dec.accepted else (result or {}).get("reason", "starting")
+            status = status if status in STATUS else "validate_failed"
+        fresh = self.stale.last_fresh_ts
+        if fresh is not None and (self._reported is None or fresh - self._reported >= 300.0
+                                  or fresh < self._reported):
+            self._reported = fresh
+        n = max(1, len(self.outcomes))
+        margins = self.stats.margins or self.stats.last_margins
+        lead = self.phase.lead if self.phase is not None else None
+        self.mqttc.publish_state(f"{self.cfg.mqtt_main_topic}/diag", json.dumps({
+            "last_reading": None if self._reported is None else
+            datetime.fromtimestamp(self._reported, timezone.utc).isoformat(timespec="seconds"),
+            "status": status,
+            "success": round(100 * sum(a for a, _ in self.outcomes) / n),
+            "first_try": round(100 * sum(b for _, b in self.outcomes) / n),
+            "photo_time": None if lead is None else round(lead, 1),
+            "margin": round(min(margins.values()), 2) if margins else None,
+            "camera": "ON" if self.health.reachable else "OFF",
+            "paused": "OFF" if self.paused_until is None or now >= self.paused_until else "ON"}))
+        self.mqttc.publish_state(f"{self.cfg.mqtt_main_topic}/leak", self.leak.as_json())
+
+    def wait(self, seconds):
+        """Sleep until the next cycle, handling commands from HA meanwhile."""
+        end = self.clock() + seconds
+        while True:
+            left = end - self.clock()
+            if left <= 0:
+                return
+            try:
+                name, value = self.mqttc.commands.get(timeout=left)
+            except queue.Empty:
+                return
+            if self._command(name, value):
+                return
+
+    def _command(self, name, value):
+        """Returns True when the next cycle should start now."""
+        self.log.info("Command from Home Assistant: %s %s", name, value)
+        if name == "read_now":
+            return True
+        if name == "find_display" and self.relocator is not None:
+            self.relocator.request()
+            return True
+        if name == "new_meter":
+            self._new_meter()
+            return True
+        if name == "pause":
+            # Ends by itself: nobody has to remember to switch it back.
+            self.paused_until = self.wall() + 900.0 if value.upper() == "ON" else None
+            self.publish_diagnostics()
+            return self.paused_until is None
+        self.log.warning("Unknown command %s", name)
+        return False
+
+    def _new_meter(self):
+        """Forget the total; the next readings that agree become the baseline."""
+        self.gate = ReadingGate.from_config(self.cfg)
+        self.stale.last_fresh_ts = None
+        self.mqttc.set_available(False)
+        self.leak.reset()
+        self.meter_since = datetime.fromtimestamp(self.wall(), timezone.utc).isoformat(timespec="seconds")
+        replace_state(self.cfg.state_path, {
+            "total": None, "ts": None, "meter_type": self.cfg.meter_type, "dial_histories": {},
+            "meter_since": self.meter_since})
+        self.log.warning("New meter: the old total is forgotten (state.json.bak.* keeps it)")
+        if self.mqttc.device is not None:
+            self.mqttc.device.meter_since = self.meter_since
+            self.mqttc.discovery()
 
     def _make_relocator(self):
         path = os.path.expanduser(self.cfg.align.reference_path)
@@ -702,6 +812,14 @@ class DigitalService:
     def interval(self):
         """Seconds between cycles right now."""
         cfg = self.cfg
+        if cfg.by_use:
+            pause = self.leak.pause_min()
+            idle = pause is not None and pause * 60.0 >= cfg.active_for_sec
+            mode, seconds = ("idle", cfg.idle_interval_sec) if idle else ("water runs", cfg.interval_sec)
+            if mode != self._mode:
+                self.log.info("Sampling mode -> %s (interval=%gs)", mode, seconds)
+                self._mode = mode
+            return seconds
         quiet = cfg.quiet_hours_enabled and _in_window_local(
             datetime.fromtimestamp(self.wall()), cfg.quiet_start, cfg.quiet_end)
         mode, seconds = ("quiet", cfg.quiet_interval_sec) if quiet else ("normal", cfg.interval_sec)
@@ -717,6 +835,7 @@ class DigitalService:
         if abs(jump) > 2.0:
             self.log.warning("The system clock jumped by %+.0f s; adjusting", jump)
             self.gate.shift_time(jump)
+            self.leak.shift_time(jump)
             if self.stale.last_fresh_ts is not None:
                 self.stale.last_fresh_ts += jump
 
@@ -732,13 +851,27 @@ class DigitalService:
         try:
             self._follow_clock()
             self.mqttc.ensure_connection()
+            if self.paused_until is not None:
+                if self.wall() < self.paused_until:
+                    return min(30.0, self.paused_until - self.wall())
+                self.log.info("Pause for aiming is over")
+                self.paused_until = None
             result = run_digital_cycle(self.cfg, self.ocr, self.aligner, self.session, None,
                                        self.log, on_attempt=self._overlay, gate=self.gate,
                                        phase=self.phase, corpus=self.corpus, stats=self.stats,
                                        health=self.health, layout=self.layout, clock=self.clock, wall=self.wall,
                                        sleep=self.sleep)
             dec = handle_digital_result(self.cfg, self.mqttc, self.gate, self.stale, result, self.log,
-                                        now=self.wall(), corpus=self.corpus)
+                                        now=self.wall(), corpus=self.corpus,
+                                        meter_since=self.meter_since)
+            if dec is not None and dec.accepted:
+                for name, on in self.leak.reading(dec.litres, self.gate.last_ts,
+                                                  corrected=dec.kind in ("baseline", "rebaseline"),
+                                                  burst=self.gate.burst_lpm is not None).items():
+                    self.log.log(logging.WARNING if on else logging.INFO, "Leak rule %s -> %s (%s)",
+                                 name, "ON" if on else "off", self.leak.as_json())
+            self._count_cycle(result, dec)
+            self.publish_diagnostics(result, dec)
             if self.relocator is not None:
                 self._follow_camera(result, dec)
             self.errors = 0

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import queue
 
 import paho.mqtt.client as mqtt
 
@@ -32,9 +33,16 @@ class MqttClient:
                                    or f"{cfg.mqtt_main_topic}/status")
         self.available = False
         self.flow_from_layout = False   # the geometric reader reads the flow line
+        # With device discovery "is the service there" and "is the reading fresh"
+        # are two topics: diagnostics must stay readable while readings fail.
+        self.service_topic = f"{cfg.mqtt_main_topic}/service"
+        self.device = None              # HaDevice, set before connect()
+        self.commands = queue.Queue(maxsize=20)     # (name, payload) from HA
         self._latest = {}               # topic -> (payload, retain, qos)
+        two_topics = getattr(cfg, "mqtt_discovery", "components") == "device"
         try:
-            self.client.will_set(self.availability_topic, "offline", qos=1, retain=True)
+            self.client.will_set(self.service_topic if two_topics else self.availability_topic,
+                                 "offline", qos=1, retain=True)
             self.client.reconnect_delay_set(min_delay=1, max_delay=60)
         except Exception as e:
             self.log.warning(f"MQTT will/reconnect setup failed: {e}")
@@ -57,6 +65,9 @@ class MqttClient:
                 # Replace the LWT's retained "offline" (or confirm it) with the
                 # current freshness-derived state.
                 self._publish_availability()
+                if self.device is not None:
+                    client.subscribe([(f"{self.cfg.mqtt_main_topic}/cmd/+", 1),
+                                      (f"{self.cfg.ha_discovery_prefix}/status", 1)])
                 self.resend()
             else:
                 self.connected = False
@@ -66,6 +77,22 @@ class MqttClient:
             self.connected = False
             self.log.warning(f"MQTT disconnected rc={reason_code}")
 
+        def _on_message(client, userdata, msg):
+            text = msg.payload.decode("utf-8", "replace").strip()
+            if msg.topic == f"{self.cfg.ha_discovery_prefix}/status":
+                if text == "online" and not msg.retain:
+                    self.device.on_ha_start()
+                return
+            # A retained command would run again on every reconnect.
+            if msg.retain or len(text) > 20:
+                self.log.warning("Ignored a retained or odd command on %s", msg.topic)
+                return
+            try:
+                self.commands.put_nowait((msg.topic.rsplit("/", 1)[-1], text))
+            except queue.Full:
+                self.log.warning("Too many commands waiting; dropped %s", msg.topic)
+
+        self.client.on_message = _on_message
         self.client.on_connect = _on_connect
         self.client.on_disconnect = _on_disconnect
     def _ensure_loop(self):
@@ -87,8 +114,8 @@ class MqttClient:
         """Kept for callers; paho's loop thread owns reconnection."""
         self._ensure_loop()
     def publish_state(self, t, p, retain=True, qos=1):
-        """Publish a state and remember it, so a reconnect can send it again.
-        Unchanged states are not repeated."""
+        """Publish a state and remember it, so a reconnect or an HA restart can
+        send it again. Unchanged states are not repeated."""
         if self._latest.get(t, (None,))[0] == p and self.connected:
             return
         self._latest[t] = (p, retain, qos)
@@ -97,6 +124,8 @@ class MqttClient:
         for t, (p, retain, qos) in list(self._latest.items()):
             self.publish(t, p, retain=retain, qos=qos)
     def _publish_availability(self):
+        if self.device is not None:
+            self.publish(self.service_topic, "online", retain=True, qos=1)
         self.publish(self.availability_topic,
                      "online" if self.available else "offline", retain=True, qos=1)
     def set_available(self, available):
@@ -120,24 +149,37 @@ class MqttClient:
         out = {"availability_topic": self.availability_topic,
                "payload_available": "online",
                "payload_not_available": "offline"}
-        stale = float(getattr(self.cfg, "mqtt_stale_after_sec", 0) or 0)
-        if stale > 0:
-            slowest = max(getattr(self.cfg, "interval_sec", 0),
-                          getattr(self.cfg, "quiet_interval_sec", 0))
-            out["expire_after"] = int(max(1.5 * stale, 5 * slowest))
+        if self.expire_after():
+            out["expire_after"] = self.expire_after()
         return out
+    def expire_after(self):
+        stale = float(getattr(self.cfg, "mqtt_stale_after_sec", 0) or 0)
+        if stale <= 0:
+            return 0
+        slowest = max(getattr(self.cfg, "interval_sec", 0), getattr(self.cfg, "quiet_interval_sec", 0))
+        return int(max(1.5 * stale, 5 * slowest))
     def close(self, timeout=2.0):
         """Say "offline" and disconnect, so no last will is needed."""
         try:
             if self.connected:
                 self.available = False
                 info = self.client.publish(self.availability_topic, "offline", retain=True, qos=1)
+                if self.device is not None:
+                    info = self.client.publish(self.service_topic, "offline", retain=True, qos=1)
                 info.wait_for_publish(timeout)
             self.client.disconnect()
             self.client.loop_stop()
         except Exception as e:
             self.log.warning(f"MQTT close failed: {e}")
     def discovery(self):
+        """Announce the entities, in the form `mqtt.discovery` asks for."""
+        if self.device is None:
+            self._components()
+        elif self.cfg.mqtt_discovery == "device":
+            self.device.announce()
+        elif not self.device.withdraw(self._components):
+            self._components()
+    def _components(self):
         base = self.cfg.mqtt_main_topic
         pre  = self.cfg.ha_discovery_prefix
 
