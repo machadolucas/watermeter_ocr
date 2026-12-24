@@ -296,8 +296,16 @@ def run_digital_cycle(cfg, ocr, aligner, session, prev_total, log,
         """Photograph a changed value again. Returns (state, agreed); agreed is
         None when no second look was possible."""
         def agree(a, b):
+            # Normal use only: at burst speed two photos 2 s apart may differ
+            # by 5 L, which is exactly what a half-changed digit adds.
             step = b["litres"] - a["litres"]
-            return 0 <= step <= gate._bound(gate.burst_max_lpm, b["ts"] - a["ts"])
+            return 0 <= step <= gate._bound(gate.confirm_above_lpm, b["ts"] - a["ts"])
+
+        def climbs(s):
+            # A real burst: three photos that rise by about the same amount.
+            steps = [(b["litres"] - a["litres"], b["ts"] - a["ts"]) for a, b in zip(s, s[1:])]
+            return (len(steps) == 2 and abs(steps[0][0] - steps[1][0]) <= 1
+                    and all(0 < d <= gate._bound(gate.burst_max_lpm, dt) for d, dt in steps))
         shots = [first]
         for n in (2, 3):
             if phase is not None and phase.confident():
@@ -313,6 +321,8 @@ def run_digital_cycle(cfg, ocr, aligner, session, prev_total, log,
             shots.append(s)
         if len(shots) == 1:
             return first, None
+        if climbs(shots):
+            return shots[-1], True
         for s in shots:
             _keep(s, "disagree")
         return shots[-1], False

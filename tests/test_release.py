@@ -211,6 +211,30 @@ def test_rollback_restores_the_launchd_job(env):
     assert plist.read_text() == "old job"
 
 
+def test_rollback_restores_a_config_the_old_release_accepts(env):
+    cfg = env["tmp"] / "app" / "config.yaml"
+    old = cfg.read_text()
+    # The old release refuses a setting it doesn't know.
+    _exe(env["bin"] / "watermeter",
+         f'[ "$1" = --check-config ] && {{ grep -q new_key "{cfg}" && exit 78; exit 0; }}\necho old')
+    nb, no = _new_build(env)
+    assert _run(env, f"stage_release {nb} {no} && activate_release").returncode == 0
+    cfg.write_text(old + "new_key: 1\n")
+    r = _run(env, "rollback_release")
+    assert r.returncode == 0 and "restored the one it ran" in r.stdout
+    assert cfg.read_text() == old
+    assert "new_key" in (env["tmp"] / "app" / "config.yaml.rolled-back").read_text()
+
+
+def test_rollback_keeps_a_config_the_old_release_accepts(env):
+    cfg = env["tmp"] / "app" / "config.yaml"
+    nb, no = _new_build(env)
+    assert _run(env, f"stage_release {nb} {no} && activate_release").returncode == 0
+    cfg.write_text(cfg.read_text() + "# recalibrated\n")
+    assert _run(env, "rollback_release").returncode == 0
+    assert "recalibrated" in cfg.read_text()
+
+
 def test_install_sh_uses_the_transaction():
     text = (REPO / "install.sh").read_text()
     assert 'source "$REPO_DIR/release.sh"' in text

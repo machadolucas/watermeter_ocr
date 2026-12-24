@@ -172,11 +172,12 @@ def main(argv=None):
     # Validate before logging, MQTT or the network: a bad config is reported
     # with every problem at once and never half-starts the service.
     try:
-        cfg = load_config(a.config)
+        unknown = []
+        cfg = load_config(a.config, on_unknown=None if a.check_config else unknown.append)
         # --reset-total only edits state.json; the loop requirements don't apply.
         problems = runtime_config_problems(cfg) if a.reset_total is None else []
         if problems:
-            raise ConfigError(a.config, problems)
+            raise ConfigError(a.config, unknown + problems)
     except ConfigError as e:
         print(f"error: {e}", file=sys.stderr)
         if a.log and not a.check_config:
@@ -196,6 +197,8 @@ def main(argv=None):
     ensure_dir(os.path.dirname(cfg.log_path))
     setup_logging(a.log or cfg.log_path, cfg.log_max_bytes, cfg.log_backup_count)
     log = logging.getLogger("watermeter")
+    for problem in unknown:
+        log.error("Ignoring a setting this version doesn't know: %s", problem)
 
     lock = ServiceLock(os.path.join(os.path.dirname(cfg.state_path) or ".", "service.lock"))
     if not lock.acquire(wait_sec=0.0 if a.reset_total is not None else 25.0):

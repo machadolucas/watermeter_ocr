@@ -206,8 +206,13 @@ class Config:
     view_observation_slack_sec: float = 0.25
 
 
-def load_config(path)->Config:
+def load_config(path, on_unknown=None)->Config:
     """Load + validate config.yaml. Raises ConfigError listing every problem.
+
+    `on_unknown`, when given, receives each unknown-key problem instead of it
+    being fatal. The running service uses it: after a rollback the older
+    program meets settings it doesn't know, and refusing to start would turn a
+    bad release into an outage. --check-config and the installer stay strict.
 
     Validation runs in two passes: the raw YAML (unknown keys, types, enums,
     ranges, ROI shapes, regexes) before anything is built, then the built
@@ -219,7 +224,8 @@ def load_config(path)->Config:
     if not isinstance(raw, dict):
         raise ConfigError(path, ["top level must be a mapping of sections"])
     problems = _validate_raw(raw)
-    if problems:
+    unknown = [p for p in problems if ": unknown key" in p] if on_unknown is not None else []
+    if len(problems) > len(unknown):
         raise ConfigError(path, problems)
     raw = _normalize_sections(raw, _CONFIG_SCHEMA)
     try:
@@ -228,7 +234,9 @@ def load_config(path)->Config:
         raise ConfigError(path, [f"could not build config: {e}"]) from e
     problems = _validate_built(cfg)
     if problems:
-        raise ConfigError(path, problems)
+        raise ConfigError(path, unknown + problems)
+    for p in unknown:
+        on_unknown(p)
     return cfg
 
 

@@ -147,6 +147,8 @@ activate_release() {
     mv -f "$staged/launchd.plist" "$PLIST"
   fi
   rmdir "$staged"
+  # The config as the replaced release knows it (mode 600 is kept).
+  if [ -f "$APP_ROOT/config.yaml" ]; then cp -p "$APP_ROOT/config.yaml" "$BIN_DIR/config.yaml.prev"; fi
   now="$(date +%s)"
   if [ $((now - $(last_reading_ts))) -lt "$READING_FRESH_SEC" ]; then was_reading=1; fi
   _rel_log "Restarting the service; health gate 2 (${HEALTH_WAIT_SEC}s)"
@@ -180,6 +182,15 @@ rollback_release() {
   done
   if [ -f "$BIN_DIR/launchd.plist.prev" ]; then
     cp -p "$BIN_DIR/launchd.plist.prev" "$PLIST"
+  fi
+  # Settings added for the newer release can make the older program refuse to
+  # start. Only then go back to the config it ran with.
+  if [ -f "$BIN_DIR/config.yaml.prev" ] \
+     && ! "$BIN_DIR/watermeter" --check-config --config "$APP_ROOT/config.yaml" >/dev/null 2>&1; then
+    cp -p "$APP_ROOT/config.yaml" "$APP_ROOT/config.yaml.rolled-back"
+    cp -p "$BIN_DIR/config.yaml.prev" "$APP_ROOT/config.yaml"
+    _rel_log "WARNING: the previous release rejects the current config.yaml; restored the one it ran"
+    _rel_log "with. The newer one is kept as config.yaml.rolled-back"
   fi
   _rel_log "Rolled back to the previous binaries; restarting"
   _restart_service && service_healthy

@@ -179,6 +179,8 @@ The meter is bidirectional, and the re-baseline frees a total trapped high by an
 
 Measure the re-baseline span over the run, never over the last N readings: three readings at the live 20 s interval span 40 s, so the old 60 s rule could not fire (23 min of a wrong total, 2026-11-12). Tests must use the live intervals (20 and 60 s), not a convenient 30 s.
 
+The rate reads 0 between litres that are more than 2 min apart, so leaks below 0.5 L/min never show in it. Leak rules must use the time between litres (when the total last changed), not the rate.
+
 Other parts of the digital decision path: `read_digital_frame` (one frame → state dict), `_verify` inside `run_digital_cycle` (second photo of a changed total), `ReadingGate.resolve` (fills 1-2 unreadable cells when only one total fits), `RateEstimator`, `FrameCorpus` + `tools/replay.py` (saved frames and log replay; run it before changing the classifier or the gate), `ReadingStats` (hourly `Reading hourly` line). `_drop_decimal_point` runs before the digit blob is dilated: the LCD's point used to merge with 0, 2, 6 and 8.
 
 Tests patch a function where it is used, not on the facade: `patch.object(wtm.digital, "capture_frame")`.
@@ -191,7 +193,8 @@ Tests patch a function where it is used, not on the facade: `patch.object(wtm.di
 - `ServiceLock` (`service.lock` beside `state.json`): one copy per state file. A foreground run and `--reset-total` need the LaunchAgent stopped.
 - `save_json` fsyncs, renames and keeps `state.json.prev`; `load_state` falls back to it and clamps a future timestamp. A clock jump while running is handled by `ReadingGate.shift_time`.
 - The per-digit path writes no image files (`needs_image_files`); only Vision reads frames by path.
-- Release gate 3 (`release.sh`): if the old build was reading the meter, the new one must accept a reading within 5 min, or everything, plist included, rolls back. The build's git version is logged at start.
+- Release gate 3 (`release.sh`): if the old build was reading the meter, the new one must accept a reading within 5 min, or everything, plist included, rolls back. The build's git version is logged at start. A rollback also restores the config the old build ran with, but only if that build rejects the current one. The running service logs unknown settings and ignores them; `--check-config` and the installer stay strict.
+- `CameraHealth.is_repeat`: byte-identical photos count as no photo. A frozen picture would otherwise look like a healthy meter with no water use.
 
 ### LCD view rotation and `ViewPhase`
 

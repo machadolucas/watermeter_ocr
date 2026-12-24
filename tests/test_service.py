@@ -404,6 +404,27 @@ def test_config_error_reaches_the_log(tmp_path, config_file):
     assert "typo" in (tmp_path / "w.log").read_text()
 
 
+def test_service_starts_with_a_setting_it_does_not_know(tmp_path, config_file):
+    cfg = json.loads(config_file.read_text())
+    cfg["digital"] = {"from_the_future": 1}
+    config_file.write_text(json.dumps(cfg))
+    assert _spawn(config_file, "--check-config").wait(20) == W.EX_CONFIG     # installer: strict
+    p = _spawn(config_file)
+    try:
+        assert _wait_log(tmp_path, "Capture failed")
+        assert "from_the_future" in (tmp_path / "w.log").read_text()
+    finally:
+        p.terminate()
+        p.wait(20)
+
+
+def test_repeated_picture_is_no_photo(esphome):
+    health = CameraHealth(LOG)
+    assert W.capture_frame(esphome, _Board(), LOG, health=health) is not None
+    assert W.capture_frame(esphome, _Board(), LOG, health=health) is None       # same bytes
+    assert "repeats" in health.error and not health.reachable
+
+
 def test_stop_inside_a_photo_switches_the_flash_off(esphome):
     b = _Board(photo=SystemExit(0))         # what the signal handler raises
     with pytest.raises(SystemExit):

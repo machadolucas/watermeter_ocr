@@ -1,6 +1,7 @@
 """One lit photo from the ESP32 camera."""
 from __future__ import annotations
 
+import hashlib
 import time
 
 import cv2
@@ -105,6 +106,15 @@ class CameraHealth:
         self.lost_at = None
         self.failures = 0
         self.error = ""
+        self._last_photo = None
+
+    def is_repeat(self, content):
+        """True when the camera sent the very same bytes again. Sensor noise
+        makes every real photo different, so a repeat is an old picture: read
+        as a photo, it would look like a healthy meter with no water use."""
+        digest = hashlib.blake2b(content, digest_size=16).digest()
+        repeat, self._last_photo = digest == self._last_photo, digest
+        return repeat
 
     @property
     def reachable(self):
@@ -143,6 +153,8 @@ def capture_frame(cfg, session, log, stamp=None, health=None):
             content = _fetch_jpeg(cfg, session, log, stamp=stamp)
         if not content:
             raise ValueError("empty image body")
+        if health is not None and health.is_repeat(content):
+            raise ValueError("the camera repeats its previous picture")
         raw = cv2.imdecode(np.frombuffer(content, np.uint8), cv2.IMREAD_COLOR)
         if raw is None:
             raise ValueError("image decode failed")

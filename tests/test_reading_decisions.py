@@ -144,7 +144,7 @@ def test_resolved_readings_are_no_evidence_and_expire():
 
 # --- the photo cycle -------------------------------------------------------
 
-def _cycle(frames, gate, phase=None, corpus=None, stats=None, **cfg_fields):
+def _cycle(frames, gate, phase=None, corpus=None, stats=None, photo_sec=1.5, **cfg_fields):
     """Run one cycle over scripted cell strings ("_" = unreadable, None = no photo)."""
     cfg = Config(esp32_base_url="http://unused", meter_type="digital",
                  digital_total_int_digits=CELLS_INT, digital_total_frac_digits=CELLS_FRAC,
@@ -155,7 +155,7 @@ def _cycle(frames, gate, phase=None, corpus=None, stats=None, **cfg_fields):
     def capture(cfg, session, log, stamp):
         current[0] = next(script)
         stamp.update(t_frame=now[0] + 1.3, jpeg=b"jpeg")
-        now[0] += 1.5
+        now[0] += photo_sec
         return None if current[0] is None else np.zeros((10, 10, 3), np.uint8)
 
     def read(ocr, path, rois, **kw):
@@ -186,6 +186,21 @@ def test_photo_between_two_digits_is_outvoted():
     r, _ = _cycle(["000058739", "000058737", "000058737"], _gate(), stats=stats)
     assert r["success"] and r["litres"] == 58737
     assert stats.counts["verified"] == 1
+
+
+@pytest.mark.parametrize("photo_sec", [1.5, 2.0, 2.5, 3.0])
+@pytest.mark.parametrize("true,caught", [("000069955", "000069959"), ("000069954", "000069959")])
+def test_half_changed_digit_on_the_second_photo_is_outvoted(photo_sec, true, caught):
+    before = f"{int(true) - 1:09d}"
+    g = ReadingGate(last_l=69952, last_ts=940.0, confirm_above_lpm=14)     # quiet hours: 60 s ago
+    r, _ = _cycle([before, caught, true], g, photo_sec=photo_sec)
+    assert r["success"] and r["litres"] == int(true)
+
+
+def test_three_photos_of_a_burst_agree():
+    g = ReadingGate(last_l=70000, last_ts=980.0, confirm_above_lpm=14)
+    r, _ = _cycle(["000070027", "000070030", "000070033"], g, photo_sec=2.0)
+    assert r["litres"] == 70033 and r["reason"] == "implausible"    # evidence for the burst rule
 
 
 def test_changed_value_that_repeats_needs_two_photos_and_steady_value_one():
