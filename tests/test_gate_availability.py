@@ -96,9 +96,10 @@ class TestReadingGate:
         # are all lower and agree with each other.
         g = ReadingGate(last_l=57294, last_ts=0.0, rebaseline_count=3,
                         rebaseline_min_span_sec=60)
-        assert g.evaluate(57236, 20.0).kind == "backward"
-        assert g.evaluate(57236, 50.0).kind == "backward"
-        d = g.evaluate(57237, 80.0)   # span 60 s, 3 consistent readings
+        # 58 L is a mid-size correction: five readings over five minutes.
+        for t in range(20, 320, 20):
+            assert g.evaluate(57236, float(t)).kind == "backward"
+        d = g.evaluate(57237, 320.0)
         assert d.accepted and d.kind == "rebaseline" and g.last_l == 57237
 
     def test_backward_run_needs_min_span(self):
@@ -297,12 +298,16 @@ class TestHandleDigitalResult:
         mq.msgs.clear()
         for t in range(20, 600, 20):             # < 10 min of give-ups
             handle_digital_result(cfg, mq, gate, stale, _fail("wrong_view", t), log, now=t)
-        assert mq.available and not mq.msgs
+        assert mq.available
+        assert mq.msgs == [("home/watermeter/main/rate", "None"),
+                           ("home/watermeter/main/rate_lpm", "None")]
 
+        mq.msgs.clear()
         for t in range(600, 3 * 3600, 20):       # past 10 min: offline once
             handle_digital_result(cfg, mq, gate, stale, _fail("wrong_view", t), log, now=t)
         assert mq.msgs == [("home/watermeter/status", "offline")]
 
+        # After the second failed cycle the rate is unknown, not frozen.
         # Recovery 3 h later, 300 L used meanwhile: first reading is a
         # candidate (stays offline), the next independent capture confirms
         # it and the true cumulative total goes out before "online".
@@ -320,9 +325,9 @@ class TestHandleDigitalResult:
         log = logging.getLogger("t")
         gate.last_l, gate.last_ts = 57294, 0.0
         stale.mark_fresh(0.0)
-        for t, v in ((20, 57236), (50, 57236)):
-            handle_digital_result(cfg, mq, gate, stale, _fail("implausible", t, v), log, now=t)
-        handle_digital_result(cfg, mq, gate, stale, _fail("implausible", 80, 57237), log, now=80)
+        for t in range(20, 320, 20):
+            handle_digital_result(cfg, mq, gate, stale, _fail("implausible", t, 57236), log, now=t)
+        handle_digital_result(cfg, mq, gate, stale, _fail("implausible", 320, 57237), log, now=320)
         assert ("home/watermeter/main/value", "57.237") in mq.msgs
         assert ("home/watermeter/main/rate_lpm", "0.000") in mq.msgs
 

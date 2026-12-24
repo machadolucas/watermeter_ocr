@@ -71,6 +71,8 @@ The service exits 78 (EX_CONFIG) before logging, MQTT or any network access when
 | `processing.save_debug_overlays` | `true` | Whether to write annotated overlay JPEGs. |
 | `processing.debug_dir` | `~/watermeter/debug` | Overlay destination. |
 | `processing.debug_keep_latest_only` | `true` | `true` overwrites a single `overlay_latest.jpg`; `false` timestamps each. |
+| `processing.corpus_dir` | `~/watermeter/corpus` | *(digital)* Raw frames of failed, rejected and corrected readings plus a few good ones, each with a JSON sidecar. Score them with `tools/replay.py`. They show the whole meter face (serial number, QR code): never commit them. |
+| `processing.corpus_max_frames` | `300` | *(digital)* Oldest frames are deleted beyond this. `0` disables the corpus. |
 | `processing.quiet_hours.*` | off | Reduced sampling window (see below). |
 | `mqtt.host`, `port`, `username`, `password` | — | Broker connection. |
 | `mqtt.topic` | `home/watermeter` | Base topic for published sensor values. |
@@ -99,8 +101,9 @@ The service exits 78 (EX_CONFIG) before logging, MQTT or any network access when
 | `digital.total_regex` | `^\d{6}\.?\d{3}$` | *(digital)* Regex that Vision's raw total output must match. |
 | `digital.flow_regex` | `^\d{1,3}\.\d{3}$` | *(digital)* Regex for Vision's flow output. |
 | `digital.max_retries` | `2` | *(digital)* Extra captures per cycle if the display is on a diagnostic view. |
-| `digital.retry_delay_sec` | `5.5` | *(digital)* Delay between retries. Must exceed longest diag-view dwell (5.0 s). |
+| `digital.retry_delay_sec` | `5.5` | *(digital)* Delay between retries while the LCD rotation is unknown (no view sync, or not yet confident). Must exceed longest diag-view dwell (5.0 s). |
 | `digital.cycle_budget_sec` | `45` | *(digital)* No new attempts once a cycle has run this long. |
+| `digital.verify_changes` | `true` | *(digital)* Photograph a changed total again at once and accept only photos that agree. A frame taken while the LCD switches digits shows both: 3+4 and 5+7 read as 9. |
 | `digital.view_sync.enabled` | `false` | *(digital)* Time captures to the LCD's numeric view (see "The rotating display"). |
 | `digital.view_sync.period_sec` | `20.0` | *(digital)* View-rotation period. |
 | `digital.view_sync.numeric_dwell_sec` | `11.0` | *(digital)* Length of the numeric window. |
@@ -121,8 +124,9 @@ The service exits 78 (EX_CONFIG) before logging, MQTT or any network access when
 | `postproc.flow_slack_l` | `1` | *(digital)* Litres of slack on both bounds and the backward `hold` band. |
 | `postproc.confirm_min_gap_sec` | `15.0` | *(digital)* A candidate must be confirmed by a later independent capture at least this far on. |
 | `postproc.candidate_ttl_sec` | `600.0` | *(digital)* An unconfirmed candidate expires after this long. |
-| `postproc.rebaseline_count` | `3` | *(digital)* Consecutive agreeing backward readings needed to re-baseline. |
-| `postproc.rebaseline_min_span_sec` | `60.0` | *(digital)* Those readings must also span at least this long. |
+| `postproc.rebaseline_count` | `3` | *(digital)* Agreeing backward readings, ≥ `confirm_min_gap_sec` apart, needed to lower the total by up to 10 L. Up to 100 L needs 5 over 5 min, more than that 10 over 30 min (logged as ERROR). |
+| `postproc.rebaseline_min_span_sec` | `60.0` | *(digital)* The run of agreeing readings must also span at least this long. |
+| `postproc.burst_max_lpm` | `120.0` | *(digital)* Three readings that climb steadily at 0.75 × `max_flow_lpm` up to this rate are a pipe burst and are accepted. |
 | `alignment.enabled` | `true` | Run ORB+RANSAC alignment to the reference frame. |
 | `alignment.reference_path` | `~/watermeter/reference.jpg` | Reference image for alignment. Auto-captured on first run if missing. |
 | `alignment.anchor_rois` | — | Normalized rectangles where ORB is allowed to look for features. Keep over stable printed areas. |
@@ -275,7 +279,7 @@ Calibrating both ROIs is strictly better when you can manage the reflections; ca
 4. Check `is_valid_digital_view` — cheap pre-validator that rejects frames with too few digit characters (diagnostic screens).
 5. Parse each line with the configured regex. `parse_digital_total` injects a decimal at position -3 if Vision didn't see one.
 6. Run `validate_digital_reading` — reject non-finite or negative flow — and `ReadingGate.preview` on the total. An implausible step is retried with reason `implausible`.
-7. If any step fails, retry up to `digital.max_retries` times with `digital.retry_delay_sec` between captures (or until the next numeric window when view sync knows the phase); `digital.cycle_budget_sec` stops new attempts in a slow cycle. After that, skip the cycle and hold the previous value; the give-up is logged at WARNING with digits, litres and the gate detail.
+7. A changed total is photographed again in the same numeric view (`digital.verify_changes`); if photos disagree a third one decides. A parsed reading then ends the cycle, whatever the gate thinks of it. If the view was wrong or a digit unreadable, retry up to `digital.max_retries` times: with view sync once at once while the numeric view lasts and then in the next numeric window, otherwise after `digital.retry_delay_sec`. `digital.cycle_budget_sec` stops new attempts in a slow cycle. If one or two cells stayed unreadable and exactly one total fits both the readable digits and the gate's immediate range, that total is used (`resolved`); it never counts as evidence, and not for longer than an hour without a full frame. Otherwise the previous value is held and the give-up is logged at WARNING with the reason, digits and gate detail. An unreadable flow line never costs the total.
 8. `handle_digital_result` runs `ReadingGate.evaluate` on the cycle's final reading. An accepted reading is published (value with 3 decimals, QoS 1, retained) and saved to `state.json`.
 
 ### Acceptance policy (`ReadingGate`)
@@ -286,7 +290,10 @@ The digital path works in integer litres and does not use `big_jump_guard` or `m
 - Forward step > `max_flow_lpm` (40) × dt + 1 L: rejected `too_fast`.
 - In between: `candidate`, accepted only when a later independent capture (≥ `confirm_min_gap_sec` 15 s, within `candidate_ttl_sec` 600 s) confirms it.
 - Backward ≤ 1 L: `hold`.
-- Larger backward: rejected, unless `rebaseline_count` (3) consecutive backward readings agree (rate-consistent) and span ≥ `rebaseline_min_span_sec` (60 s); the total is then `rebaseline`d to the lower value. The meter is bidirectional, and this frees a total trapped high by an accepted misread.
+- Larger backward: rejected until the whole run of agreeing backward readings (rate-consistent, each ≥ `confirm_min_gap_sec` after the previous) is long enough for its size: up to 10 L `rebaseline_count` (3) readings over `rebaseline_min_span_sec` (60 s), up to 100 L 5 readings over 5 min, more than that 10 readings over 30 min. The total is then `rebaseline`d to the lower value. The meter is bidirectional, and this frees a total trapped high by an accepted misread. If the higher value comes back later, one confirming reading restores it.
+- Forward beyond `max_flow_lpm`, but three readings in a row climb steadily at burst speed (30-120 L/min) from the accepted total: `burst`, accepted and followed until the flow drops.
+
+The rate comes from a 90 s sliding window over accepted readings, never from less than 15 s, and is published as `None` (unknown in HA) after two failed cycles.
 
 Sizing: observed rates 2026-10-01..11-04 were p50 6, p90 9, p99 12.9, p99.9 23.3 L/min. The service pipe is ≤ 20 mm with a pressure-reducing valve (~56 L/min at 3 m/s); a DN20 Q3 2.5 meter has Q4 ≈ 52 L/min.
 

@@ -165,9 +165,14 @@ Works in integer litres (`to_litres`) and replaces `big_jump_guard` + the elapse
 | forward > `max_flow_lpm` (40) × dt + 1 L | impossible | rejected `too_fast` |
 | in between | suspicious | `candidate`; accepted only when a later independent capture (≥ `confirm_min_gap_sec` 15 s, within `candidate_ttl_sec` 600 s) confirms it |
 | backward ≤ 1 L | noise | `hold` |
-| larger backward | rejected, unless `rebaseline_count` (3) consecutive backward readings agree (rate-consistent) and span ≥ `rebaseline_min_span_sec` (60 s) | `rebaseline` to the lower value |
+| forward too fast, but 3 readings climb steadily at 30-120 L/min | burst pipe | `burst`, followed until the flow drops |
+| larger backward | rejected until the RUN of agreeing backward readings (≥ 15 s apart) fits its size: ≤ 10 L 3 over 60 s, ≤ 100 L 5 over 5 min, more 10 over 30 min | `rebaseline` to the lower value |
 
 The meter is bidirectional, and the re-baseline frees a total trapped high by an accepted misread. Sizing: observed rates 2026-10-01..11-04 were p50 6, p90 9, p99 12.9, p99.9 23.3 L/min; the service pipe is ≤ 20 mm behind a pressure-reducing valve (~56 L/min at 3 m/s); a DN20 Q3 2.5 meter has Q4 ≈ 52 L/min.
+
+Measure the re-baseline span over the run, never over the last N readings: three readings at the live 20 s interval span 40 s, so the old 60 s rule could not fire (23 min of a wrong total, 2026-11-12). Tests must use the live intervals (20 and 60 s), not a convenient 30 s.
+
+Other parts of the digital decision path: `read_digital_frame` (one frame → state dict), `_verify` inside `run_digital_cycle` (second photo of a changed total), `ReadingGate.resolve` (fills 1-2 unreadable cells when only one total fits), `RateEstimator`, `FrameCorpus` + `tools/replay.py` (saved frames and log replay; run it before changing the classifier or the gate), `ReadingStats` (hourly `Reading hourly` line). `_drop_decimal_point` runs before the digit blob is dilated: the LCD's point used to merge with 0, 2, 6 and 8.
 
 ### LCD view rotation and `ViewPhase`
 

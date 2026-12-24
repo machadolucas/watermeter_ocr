@@ -147,6 +147,7 @@ class Config:
     immediate_dt_cap_sec:float=75.0; flow_slack_l:int=1
     confirm_min_gap_sec:float=15.0; candidate_ttl_sec:float=600.0
     rebaseline_count:int=3; rebaseline_min_span_sec:float=60.0
+    burst_max_lpm:float=120.0        # steady climbs up to this are a pipe burst, not a misread
     mqtt_host:str="127.0.0.1"; mqtt_port:int=1883
     mqtt_username:Optional[str]=None; mqtt_password:Optional[str]=None
     mqtt_main_topic:str="home/watermeter"; mqtt_client_id:str="water-ocr-mac"
@@ -246,6 +247,11 @@ class Config:
     # numeric 11.0 s, diag B 3.9 s, diag A 5.0 s, period 20.0 s.
     # No new attempt starts once a cycle has run this long (slow HTTP / OCR).
     digital_cycle_budget_sec: float = 45.0
+    # Photograph a changed total twice; the LCD can be caught between digits.
+    digital_verify_changes: bool = True
+    # Raw frames of failed / rejected / corrected readings (FrameCorpus). 0 disables.
+    corpus_dir: str = os.path.expanduser("~/watermeter/corpus")
+    corpus_max_frames: int = 300
     view_sync_enabled: bool = False
     view_period_sec: float = 20.0
     view_numeric_dwell_sec: float = 11.0
@@ -339,6 +345,7 @@ def _build_config(raw)->Config:
         candidate_ttl_sec=float(pp.get("candidate_ttl_sec",600.0)),
         rebaseline_count=int(pp.get("rebaseline_count",3)),
         rebaseline_min_span_sec=float(pp.get("rebaseline_min_span_sec",60.0)),
+        burst_max_lpm=float(pp.get("burst_max_lpm",120.0)),
         mqtt_host=raw.get("mqtt",{}).get("host","127.0.0.1"),
         mqtt_port=raw.get("mqtt",{}).get("port",1883),
         mqtt_username=raw.get("mqtt",{}).get("username",None),
@@ -390,6 +397,9 @@ def _build_config(raw)->Config:
         digital_ocr_upscale_factor = int(dig.get("ocr_upscale_factor", 1)),
         digital_save_ocr_crops = bool(dig.get("save_ocr_crops", False)),
         digital_cycle_budget_sec = float(dig.get("cycle_budget_sec", 45.0)),
+        digital_verify_changes = bool(dig.get("verify_changes", True)),
+        corpus_dir = os.path.expanduser(raw.get("processing", {}).get("corpus_dir", "~/watermeter/corpus") or ""),
+        corpus_max_frames = int(raw.get("processing", {}).get("corpus_max_frames", 300)),
         view_sync_enabled = bool(vs.get("enabled", False)),
         view_period_sec = float(vs.get("period_sec", 20.0)),
         view_numeric_dwell_sec = float(vs.get("numeric_dwell_sec", 11.0)),
@@ -430,7 +440,7 @@ _CONFIG_SCHEMA = {
     "processing": {
         **dict.fromkeys(["interval_sec", "retry_backoff_sec", "image_path", "image_timeout",
                          "max_image_bytes", "save_debug_overlays", "debug_dir",
-                         "debug_keep_latest_only"]),
+                         "debug_keep_latest_only", "corpus_dir", "corpus_max_frames"]),
         "quiet_hours": dict.fromkeys(["enabled", "start", "end", "interval_sec"]),
     },
     "digits": dict.fromkeys(["count", "per_digit_inset", "rolling_threshold_up",
@@ -444,7 +454,8 @@ _CONFIG_SCHEMA = {
     "postproc": dict.fromkeys(["monotonic_epsilon", "big_jump_guard", "big_jump_rate_per_day",
                                "big_jump_elapsed_cap_days", "max_flow_lpm", "confirm_above_lpm",
                                "immediate_dt_cap_sec", "flow_slack_l", "confirm_min_gap_sec",
-                               "candidate_ttl_sec", "rebaseline_count", "rebaseline_min_span_sec"]),
+                               "candidate_ttl_sec", "rebaseline_count", "rebaseline_min_span_sec",
+                               "burst_max_lpm"]),
     "mqtt": dict.fromkeys(["host", "port", "username", "password", "topic", "client_id",
                            "ha_discovery_prefix", "availability_topic", "stale_after_sec"]),
     "paths": dict.fromkeys(["state_path", "ocr_bin", "log_path", "log_max_bytes",
@@ -463,7 +474,7 @@ _CONFIG_SCHEMA = {
                          "min_digits", "ocr_preprocess", "total_int_digit_count",
                          "total_frac_digit_count", "flow_digit_count", "per_digit_inset",
                          "per_digit_auto_detect", "ocr_upscale_factor", "save_ocr_crops",
-                         "cycle_budget_sec"]),
+                         "cycle_budget_sec", "verify_changes"]),
         "view_sync": dict.fromkeys(["enabled", "period_sec", "numeric_dwell_sec", "margin_sec",
                                     "capture_lead_sec", "view_dwells_sec", "drift_per_sec",
                                     "drift_decay_observations", "observation_slack_sec"]),
@@ -674,7 +685,7 @@ def _validate_raw(raw):
               "big_jump_elapsed_cap_days"):
         c.num(f"postproc.{k}", pp.get(k), lo=0)
     for k in ("max_flow_lpm", "confirm_above_lpm", "immediate_dt_cap_sec",
-              "candidate_ttl_sec"):
+              "candidate_ttl_sec", "burst_max_lpm"):
         c.num(f"postproc.{k}", pp.get(k), lo=0, lo_open=True)
     for k in ("confirm_min_gap_sec", "rebaseline_min_span_sec"):
         c.num(f"postproc.{k}", pp.get(k), lo=0)
@@ -746,7 +757,7 @@ def _validate_raw(raw):
     for k in ("total_int_digit_count", "total_frac_digit_count", "flow_digit_count"):
         c.num(f"digital.{k}", dg.get(k), lo=0, hi=_MAX_DIGIT_CELLS, integer=True)
     c.num("digital.per_digit_inset", dg.get("per_digit_inset"), lo=0, hi=0.5, hi_open=True)
-    for k in ("per_digit_auto_detect", "save_ocr_crops"):
+    for k in ("per_digit_auto_detect", "save_ocr_crops", "verify_changes"):
         c.boolean(f"digital.{k}", dg.get(k))
     c.num("digital.ocr_upscale_factor", dg.get("ocr_upscale_factor"), lo=1, integer=True)
     c.num("digital.cycle_budget_sec", dg.get("cycle_budget_sec"), lo=0)
@@ -1503,10 +1514,58 @@ def to_litres(total_m3):
     return int(round(float(total_m3) * 1000.0))
 
 
+class RateEstimator:
+    """Flow in L/min from accepted readings, over a sliding window.
+
+    The LCD resolves 1 L, so a single 20 s step can only say 0, 3, 6, ...
+    L/min, and 1 L between two readings 1.5 s apart used to be published as
+    40 L/min. The average over up to `window_sec` removes both. When the flow
+    stops, the average would lag; no new litre for T seconds means the flow is
+    below 1 L per T, which bounds it at once.
+    """
+
+    def __init__(self, window_sec=90.0, min_span_sec=15.0, idle_sec=120.0):
+        self.window_sec = float(window_sec)
+        self.min_span_sec = float(min_span_sec)
+        self.idle_sec = float(idle_sec)
+        self.points = []            # [(ts, litres)] accepted, oldest first
+        self.last_tick_ts = None    # when the total last changed
+        self.lpm = 0.0
+
+    def reset(self, litres, ts):
+        self.points = [(ts, litres)]
+        self.last_tick_ts = None
+        self.lpm = 0.0
+
+    def add(self, litres, ts):
+        """Record an accepted reading; returns the current rate."""
+        if not self.points or ts <= self.points[-1][0] or litres < self.points[-1][1]:
+            self.reset(litres, ts)
+            return self.lpm
+        if litres != self.points[-1][1]:
+            self.last_tick_ts = ts
+        self.points.append((ts, litres))
+        # Keep one point at or beyond the window edge as the base.
+        while len(self.points) > 2 and ts - self.points[1][0] >= self.window_sec:
+            self.points.pop(0)
+        base_ts, base_l = self.points[0]
+        span = ts - base_ts
+        if span < self.min_span_sec:
+            return self.lpm         # too short to say anything new
+        rate = (litres - base_l) / (span / 60.0)
+        quiet = ts - self.last_tick_ts if self.last_tick_ts is not None else math.inf
+        if quiet >= self.idle_sec:
+            rate = 0.0
+        elif quiet >= self.min_span_sec:
+            rate = min(rate, 60.0 / quiet)
+        self.lpm = rate
+        return rate
+
+
 @dataclass
 class GateDecision:
     accepted: bool
-    kind: str            # baseline|ok|hold|confirmed|rebaseline|candidate|backward|too_fast
+    kind: str            # baseline|ok|hold|confirmed|burst|resolved|rebaseline|candidate|backward|too_fast|unresolved
     litres: Optional[int]  # value to publish when accepted
     detail: str = ""
 
@@ -1520,27 +1579,40 @@ class ReadingGate:
 
     - forward step ≤ confirm_above_lpm × min(dt, immediate_dt_cap_sec) + slack
       → accepted at once ("ok");
-    - forward step > max_flow_lpm × dt + slack → physically impossible
-      through this service pipe → rejected ("too_fast");
+    - forward step > max_flow_lpm × dt + slack → implausible for this service
+      pipe → rejected ("too_fast"), unless burst_count such readings climb
+      steadily at burst speed → "burst" (a misread is a constant offset, it
+      does not climb at 30+ L/min);
     - anything in between becomes a "candidate" and is accepted only when a
       later, independent capture (≥ confirm_min_gap_sec after it) confirms it
       (same or higher, consistent with max_flow_lpm) → "confirmed";
     - a backward step within slack is a "hold" (fresh, value unchanged);
-    - a larger backward step is rejected ("backward") unless the last
-      rebaseline_count backward readings agree with each other and span
-      ≥ rebaseline_min_span_sec → "rebaseline" to the lower value. This frees
-      a total trapped above the meter by an accepted misread, and follows a
-      genuine reverse step on this bidirectional meter.
+    - a larger backward step is rejected ("backward") until the whole run of
+      agreeing backward readings, each ≥ confirm_min_gap_sec apart, is long
+      enough for its size (REBASELINE_TIERS) → "rebaseline" to the lower
+      value. This frees a total trapped above the meter by an accepted
+      misread, and follows a genuine reverse step on this bidirectional meter.
+      The span is measured over the run, never over the last N readings: at a
+      20 s interval three readings span only 40 s, so the 60 s rule could not
+      fire and the total stayed wrong for 23 min (2026-11-12).
 
     Capping dt for the immediate bound means a long outage never widens what
     is accepted without confirmation — the hole through which +100/+200/+250 L
     misreads got in after give-up streaks (2026-10).
+
+    `resolve()` completes a reading with one or two unreadable cells when only
+    one total fits; such a reading is accepted as "resolved" but is never
+    evidence for a candidate, burst or rebaseline.
     """
+
+    # (correction larger than, readings, span in seconds)
+    REBASELINE_TIERS = ((100, 10, 1800.0), (10, 5, 300.0))
 
     def __init__(self, max_flow_lpm=40.0, confirm_above_lpm=25.0,
                  immediate_dt_cap_sec=75.0, slack_l=1, confirm_min_gap_sec=15.0,
                  candidate_ttl_sec=600.0, rebaseline_count=3,
-                 rebaseline_min_span_sec=60.0, last_l=None, last_ts=None):
+                 rebaseline_min_span_sec=60.0, last_l=None, last_ts=None,
+                 burst_max_lpm=120.0, burst_count=3, resolved_max_sec=3600.0):
         self.max_flow_lpm = float(max_flow_lpm)
         self.confirm_above_lpm = float(confirm_above_lpm)
         self.immediate_dt_cap_sec = float(immediate_dt_cap_sec)
@@ -1549,10 +1621,22 @@ class ReadingGate:
         self.candidate_ttl_sec = float(candidate_ttl_sec)
         self.rebaseline_count = max(2, int(rebaseline_count))
         self.rebaseline_min_span_sec = float(rebaseline_min_span_sec)
+        self.burst_max_lpm = float(burst_max_lpm)
+        self.burst_min_lpm = 0.75 * self.max_flow_lpm
+        self.burst_count = max(3, int(burst_count))
+        self.resolved_max_sec = float(resolved_max_sec)
         self.last_l = last_l
         self.last_ts = last_ts
+        self.last_full_ts = last_ts  # last accepted reading with every cell readable
         self.candidate = None   # (litres, ts)
-        self.backward = []      # [(litres, ts)] consecutive backward readings
+        self.backward = []      # [(litres, ts)] run of agreeing backward readings
+        self.climbing = []      # [(litres, ts)] run of too_fast readings that keep rising
+        self.burst_lpm = None   # rate of the burst being followed, None otherwise
+        self.superseded = None  # (litres, ts) given up by the last rebaseline
+        self.failures = 0       # cycles since the last accepted reading
+        self.rate = RateEstimator()
+        if last_l is not None and last_ts is not None:
+            self.rate.reset(last_l, last_ts)
 
     @classmethod
     def from_config(cls, cfg, last_total_m3=None, last_ts=None):
@@ -1565,9 +1649,15 @@ class ReadingGate:
             candidate_ttl_sec=cfg.candidate_ttl_sec,
             rebaseline_count=cfg.rebaseline_count,
             rebaseline_min_span_sec=cfg.rebaseline_min_span_sec,
+            burst_max_lpm=cfg.burst_max_lpm,
             last_l=None if last_total_m3 is None else to_litres(last_total_m3),
             last_ts=last_ts,
         )
+
+    @property
+    def pending(self):
+        """True while a rejected reading waits for more evidence (sample fast)."""
+        return bool(self.candidate or self.backward or self.climbing)
 
     def _bound(self, lpm, dt):
         return lpm * max(0.0, dt) / 60.0 + self.slack_l
@@ -1576,14 +1666,58 @@ class ReadingGate:
         (la, ta), (lb, tb) = a, b
         return abs(lb - la) <= self._bound(self.max_flow_lpm, tb - ta)
 
-    def _rebaseline_ready(self, seq):
-        n = self.rebaseline_count
-        if len(seq) < n:
-            return False
-        tail = seq[-n:]
-        if tail[-1][1] - tail[0][1] < self.rebaseline_min_span_sec:
-            return False
-        return all(self._consistent(a, b) for a, b in zip(tail, tail[1:]))
+    def _extend_backward(self, reading):
+        """The run of agreeing backward readings including `reading`.
+
+        A reading that disagrees with the previous one, or comes after a long
+        silence, starts a new run. One taken too soon after the previous one is
+        the same look at the display and adds no evidence."""
+        run = self.backward
+        if not run or reading[1] - run[-1][1] > self.candidate_ttl_sec:
+            return [reading]
+        if not self._consistent(run[-1], reading):
+            return [reading]
+        if reading[1] - run[-1][1] < self.confirm_min_gap_sec:
+            return run
+        return run + [reading]
+
+    def _rebaseline_need(self, size_l):
+        for above, count, span in self.REBASELINE_TIERS:
+            if size_l > above:
+                return max(self.rebaseline_count, count), max(self.rebaseline_min_span_sec, span)
+        return self.rebaseline_count, self.rebaseline_min_span_sec
+
+    def _rebaseline_ready(self, run):
+        count, span = self._rebaseline_need(self.last_l - run[-1][0])
+        return len(run) >= count and run[-1][1] - run[0][1] >= span
+
+    def _extend_climb(self, reading):
+        run = self.climbing
+        if not run or reading[1] - run[-1][1] > self.candidate_ttl_sec:
+            return [reading]
+        if reading[1] - run[-1][1] < self.confirm_min_gap_sec:
+            return run
+        rate = (reading[0] - run[-1][0]) / ((reading[1] - run[-1][1]) / 60.0)
+        if not self.burst_min_lpm <= rate <= self.burst_max_lpm:
+            return [reading]
+        return run + [reading]
+
+    def _burst_rate(self, run):
+        """L/min of a steady climb at burst speed that starts from the accepted
+        total, or None."""
+        if len(run) < self.burst_count:
+            return None
+        tail = run[-self.burst_count:]
+        steps = list(zip(tail, tail[1:]))
+        rates = [(b[0] - a[0]) / ((b[1] - a[1]) / 60.0) for a, b in steps]
+        if max(rates) > 1.5 * min(rates):
+            return None
+        # The first reading must be reachable from the accepted total too: a
+        # +600 L misread of a high digit is not, however steadily water flows.
+        dt0 = tail[0][1] - self.last_ts if self.last_ts is not None else 0.0
+        if tail[0][0] - self.last_l > self._bound(self.burst_max_lpm, dt0):
+            return None
+        return sum(rates) / len(rates)
 
     def _decide(self, litres, ts):
         if self.last_l is None:
@@ -1594,14 +1728,30 @@ class ReadingGate:
             if -d <= self.slack_l:
                 return GateDecision(True, "hold", self.last_l,
                                     f"{d:+d} L within slack")
-            if self._rebaseline_ready(self.backward + [(litres, ts)]):
+            run = self._extend_backward((litres, ts))
+            if self._rebaseline_ready(run):
                 return GateDecision(True, "rebaseline", litres,
-                                    f"{d:+d} L confirmed by {self.rebaseline_count} readings")
+                                    f"{d:+d} L confirmed by {len(run)} readings "
+                                    f"over {run[-1][1] - run[0][1]:.0f} s")
+            count, span = self._rebaseline_need(-d)
             return GateDecision(False, "backward", None,
-                                f"{d:+d} L vs accepted {self.last_l} L")
+                                f"{d:+d} L vs accepted {self.last_l} L "
+                                f"({len(run)}/{count} readings, "
+                                f"{run[-1][1] - run[0][1]:.0f}/{span:.0f} s)")
         if d <= self._bound(self.confirm_above_lpm, min(dt, self.immediate_dt_cap_sec)):
             return GateDecision(True, "ok", litres, f"{d:+d} L in {dt:.0f} s")
-        if d > self._bound(self.max_flow_lpm, dt):
+        if (self.burst_lpm is not None and dt <= 2 * self.immediate_dt_cap_sec
+                and d <= self._bound(min(self.burst_max_lpm, 1.5 * self.burst_lpm), dt)):
+            return GateDecision(True, "burst", litres, f"{d:+d} L in {dt:.0f} s, burst continues")
+        s = self.superseded
+        returning = (s is not None and ts - s[1] <= 86400.0
+                     and -self.slack_l <= litres - s[0]
+                     <= self._bound(self.max_flow_lpm, min(ts - s[1], self.candidate_ttl_sec)))
+        if d > self._bound(self.max_flow_lpm, dt) and not returning:
+            rate = self._burst_rate(self._extend_climb((litres, ts)))
+            if rate is not None:
+                return GateDecision(True, "burst", litres,
+                                    f"{d:+d} L in {dt:.0f} s, climbing steadily at {rate:.0f} L/min")
             rate = d / (dt / 60.0) if dt > 0 else float("inf")
             return GateDecision(False, "too_fast", None,
                                 f"{d:+d} L in {dt:.0f} s = {rate:.0f} L/min > "
@@ -1621,19 +1771,71 @@ class ReadingGate:
         """Decision without changing state (used for in-cycle retries)."""
         return self._decide(litres, ts)
 
-    def evaluate(self, litres, ts):
+    def resolve(self, cells, ts):
+        """Litres for a frame with one or two unreadable cells, or None.
+
+        `cells` is the per-digit list, most significant first ("" = unreadable).
+        Only totals the gate would accept at once are considered, the last two
+        cells (10 L and 1 L) must be readable, and exactly one total must fit.
+        """
+        if self.last_l is None or self.last_ts is None or self.backward:
+            return None
+        blanks = sum(1 for c in cells if not c)
+        if len(cells) < 4 or not 1 <= blanks <= 2 or not cells[-1] or not cells[-2]:
+            return None
+        dt = min(ts - self.last_ts, self.immediate_dt_cap_sec)
+        hi = self.last_l + int(self._bound(self.confirm_above_lpm, dt))
+        fits = [v for v in range(max(0, self.last_l - self.slack_l), hi + 1)
+                if len(f"{v:0{len(cells)}d}") == len(cells)
+                and all(not c or c == x for c, x in zip(cells, f"{v:0{len(cells)}d}"))]
+        return fits[0] if len(fits) == 1 else None
+
+    def evaluate(self, litres, ts, resolved=False):
+        if resolved:
+            return self._evaluate_resolved(litres, ts)
         dec = self._decide(litres, ts)
         if dec.accepted:
+            prev_l, prev_ts = self.last_l, self.last_ts
+            if dec.kind == "rebaseline":
+                self.superseded = (prev_l, ts)
+            elif self.superseded is not None and dec.litres >= self.superseded[0]:
+                self.superseded = None
+            if dec.kind == "burst":
+                self.burst_lpm = max(self.burst_min_lpm,
+                                     (dec.litres - prev_l) / (max(1.0, ts - prev_ts) / 60.0))
+            else:
+                self.burst_lpm = None
             self.last_l = dec.litres
-            self.last_ts = ts
+            self.last_ts = self.last_full_ts = ts
             self.candidate = None
             self.backward = []
+            self.climbing = []
+            if dec.kind in ("baseline", "rebaseline"):
+                self.rate.reset(dec.litres, ts)
+            else:
+                self.rate.add(dec.litres, ts)
         elif dec.kind == "candidate":
             self.candidate = (litres, ts)
             self.backward = []
         elif dec.kind == "backward":
-            self.backward = (self.backward + [(litres, ts)])[-2 * self.rebaseline_count:]
+            self.backward = self._extend_backward((litres, ts))
+            self.climbing = []
+        elif dec.kind == "too_fast":
+            self.climbing = self._extend_climb((litres, ts))
         return dec
+
+    def _evaluate_resolved(self, litres, ts):
+        since_full = ts - self.last_full_ts if self.last_full_ts is not None else math.inf
+        if since_full > self.resolved_max_sec:
+            return GateDecision(False, "unresolved", None,
+                                f"no fully readable frame for {since_full / 60.0:.0f} min")
+        dec = self._decide(litres, ts)
+        if self.backward or dec.kind not in ("ok", "hold"):
+            return GateDecision(False, "unresolved", None, dec.detail)
+        self.last_l = dec.litres
+        self.last_ts = ts
+        self.rate.add(dec.litres, ts)
+        return GateDecision(True, "resolved", dec.litres, dec.detail)
 
 
 class StaleTracker:
@@ -2625,6 +2827,32 @@ def _ink_fraction(bw, y0, y1, x0, x1):
     return float((region == 0).sum()) / region.size
 
 
+def _drop_decimal_point(crop_bw):
+    """Erase the LCD's decimal point from a binarized cell (0 = ink).
+
+    The point sits at a digit's foot, 1-3 px from a lit bottom-left segment.
+    The dilation in `_isolate_main_digit` merged the two, which stretched the
+    glyph box below the baseline: the bottom-bar probe then covered empty rows
+    and 0, 2, 6 and 8 became unreadable (682 of 685 parse failures, Nov-Dec
+    2026), or an 8 came out as a 3. A point is a compact blob low in the cell
+    and off to one side; a segment is far longer.
+    """
+    h, w = crop_bw.shape
+    num, labels, stats, centers = cv2.connectedComponentsWithStats(255 - crop_bw, connectivity=8)
+    if num <= 2:
+        return crop_bw      # nothing but (at most) the digit itself
+    out = crop_bw
+    for i in range(1, num):
+        if max(stats[i, cv2.CC_STAT_WIDTH], stats[i, cv2.CC_STAT_HEIGHT]) > 0.22 * h:
+            continue
+        cx, cy = centers[i]
+        if cy > 0.70 * h and not 0.25 * w < cx < 0.75 * w:
+            if out is crop_bw:
+                out = crop_bw.copy()
+            out[labels == i] = 255
+    return out
+
+
 def _isolate_main_digit(crop_bw):
     """Return a version of `crop_bw` where only the largest ink CLUSTER
     (the real digit) is preserved; neighbouring-digit slivers and
@@ -2644,12 +2872,15 @@ def _isolate_main_digit(crop_bw):
 
     Returns None if no ink meets the minimum size threshold.
     """
+    crop_bw = _drop_decimal_point(crop_bw)
     h_crop, w_crop = crop_bw.shape
     inv = 255 - crop_bw
     # Dilate by ~15% of the crop's smaller dimension — enough to bridge
     # the typical gap between adjacent 7-segment strokes without bridging
-    # the gap to a neighbouring digit's ROI bleed.
-    k = max(3, min(h_crop, w_crop) // 7)
+    # the gap to a neighbouring digit's ROI bleed. The height bounds it from
+    # below: a cell a few px narrower must not drop the kernel to a size that
+    # leaves a "0" in pieces.
+    k = max(3, min(h_crop, w_crop) // 7, h_crop // 13)
     kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (k, k))
     dilated = cv2.dilate(inv, kernel)
     num, labels, stats, _ = cv2.connectedComponentsWithStats(dilated, connectivity=8)
@@ -3054,59 +3285,323 @@ def capture_frame(cfg, session, log, stamp=None):
             raise ValueError("image decode failed")
         with open(cfg.image_path, "wb") as f:
             f.write(content)
+        if stamp is not None:
+            stamp["jpeg"] = content
     except Exception as e:  # includes cv2.error
         log.warning(f"Capture failed: {e}")
         return None
     return raw
 
 
+class FrameCorpus:
+    """Capped folder of raw camera frames that explain a failure.
+
+    Every event worth explaining later (unreadable cell, rejected or corrected
+    reading, photos that disagree) keeps its JPEG plus a JSON sidecar with the
+    digits, the reason and the total held at the time. A few good frames are
+    kept too (one per tenths digit a week, one an hour while water runs), so
+    the folder can score a classifier with tools/replay.py. Never raises: a
+    full disk must not cost a reading.
+    """
+
+    def __init__(self, directory, max_frames=300, log=None):
+        self.dir = os.path.expanduser(directory) if directory else ""
+        self.max_frames = int(max_frames)
+        self.log = log
+        self._last = {}     # throttle key -> wall time
+
+    @property
+    def enabled(self):
+        return bool(self.dir) and self.max_frames > 0
+
+    def save(self, jpeg, reason, ts=None, key=None, every_sec=0.0, **meta):
+        """Store one frame. `key` + `every_sec` throttle repeats of one event."""
+        if not self.enabled or not jpeg:
+            return None
+        ts = time.time() if ts is None else ts
+        key = key or reason
+        last = self._last.get(key)
+        if last is not None and 0 <= ts - last < every_sec:
+            return None
+        try:
+            os.makedirs(self.dir, mode=0o700, exist_ok=True)
+            stem = (datetime.fromtimestamp(ts).strftime("%Y%m%d-%H%M%S")
+                    + f"-{int(ts * 1000) % 1000:03d}_{re.sub(r'[^a-z0-9_]+', '_', reason.lower())}")
+            path = os.path.join(self.dir, stem + ".jpg")
+            with open(path, "wb") as f:
+                f.write(jpeg)
+            with open(os.path.join(self.dir, stem + ".json"), "w") as f:
+                json.dump({"ts": ts, "reason": reason, **meta}, f)
+            self._last[key] = ts
+            self._prune()
+            return path
+        except (OSError, TypeError, ValueError) as e:
+            if self.log is not None:
+                self.log.warning("Corpus frame not saved: %s", e)
+            return None
+
+    def save_good(self, jpeg, litres, ts, cells, flowing):
+        tenths = litres // 100 % 10
+        meta = {"digits": cells, "accepted_l": litres}
+        if self.save(jpeg, f"good_{tenths}", ts, every_sec=7 * 86400.0, **meta) is None and flowing:
+            self.save(jpeg, "good_flowing", ts, every_sec=3600.0, **meta)
+
+    def _prune(self):
+        frames = sorted(n for n in os.listdir(self.dir) if n.endswith(".jpg"))
+        for name in frames[:max(0, len(frames) - self.max_frames)]:
+            for ext in (".jpg", ".json"):
+                try:
+                    os.unlink(os.path.join(self.dir, name[:-4] + ext))
+                except FileNotFoundError:
+                    pass
+
+
+class ReadingStats:
+    """Hourly counters of reading quality, one INFO line an hour."""
+
+    KEYS = ("cycles", "ok", "parse_failed", "wrong_view", "align_failed", "no_frame",
+            "implausible", "resolved", "verified", "disagreed")
+
+    def __init__(self):
+        self.counts = dict.fromkeys(self.KEYS, 0)
+        self.blank_cells = {}
+        self.since = None
+
+    def add(self, key):
+        self.counts[key] = self.counts.get(key, 0) + 1
+
+    def blanks(self, cells):
+        for i, c in enumerate(cells):
+            if not c:
+                self.blank_cells[i + 1] = self.blank_cells.get(i + 1, 0) + 1
+
+    def summary(self, now, log):
+        if self.since is None:
+            self.since = now
+        if now - self.since < 3600.0:
+            return
+        log.info("Reading hourly %s blank_cells=%s",
+                 " ".join(f"{k}={v}" for k, v in self.counts.items()),
+                 ",".join(f"{c}:{n}" for c, n in sorted(self.blank_cells.items())) or "none")
+        self.counts = dict.fromkeys(self.KEYS, 0)
+        self.blank_cells = {}
+        self.since = now
+
+
+_NO_PHOTO = {
+    "success": False,
+    "reason": "no_frame",
+    "frame": None,
+    "aligned_ok": False,
+    "raw_total": None,
+    "raw_total_int": None,
+    "raw_total_frac": None,
+    "raw_flow": None,
+    "total_int_digits_list": [],
+    "total_frac_digits_list": [],
+    "flow_digits_list": [],
+    "total": None,
+    "flow_m3h": None,
+    "litres": None,
+    "ts": None,
+    "t_frame": None,
+    "gate_detail": None,
+    "resolved": False,
+    "jpeg": None,
+}
+
+
+def _state_cells(state):
+    """Per-digit list of the total (int + frac), or [] without cell boundaries."""
+    i, f = state.get("total_int_digits_list") or [], state.get("total_frac_digits_list") or []
+    return list(i) + list(f) if i and f else []
+
+
+def read_digital_frame(cfg, ocr, aligner, frame, log, tag="a1"):
+    """Align one frame and read its digit cells / lines.
+
+    Returns a state dict (see run_digital_cycle) whose "reason" is "numeric"
+    (total parsed), "align_failed", "wrong_view" or "parse_failed". `tag`
+    prefixes the optional debug crops.
+    """
+    state = dict(_NO_PHOTO, frame=frame)
+    if aligner is not None:
+        aligned_img, _, aligned_ok = aligner.align(frame)
+        if not aligned_ok:
+            # ROIs are drawn in the reference frame: OCR on an unaligned
+            # frame reads the wrong pixels, so don't try.
+            state["reason"] = "align_failed"
+            return state
+    else:
+        aligned_img, aligned_ok = frame, False
+
+    # OCR input comes from the aligned image in memory; path-based OCR
+    # helpers get a working copy written here, never the optional debug
+    # file (aligned_last.jpg exists only when write_debug_aligned is on).
+    ocr_path = cfg.image_path
+    if aligned_ok:
+        ocr_path = cfg.image_path + ".aligned.jpg"
+        cv2.imwrite(ocr_path, aligned_img)
+    cached_img = aligned_img
+
+    # Optional contrast preprocessing before OCR. When enabled, writes a
+    # preprocessed copy and redirects OCR calls to it. Fallthrough on
+    # failure — better to OCR the raw frame than to skip the cycle.
+    if cfg.digital_ocr_preprocess and cfg.digital_ocr_preprocess != "none":
+        preproc_path = ocr_path + ".preproc.jpg"
+        if apply_ocr_preprocess(ocr_path, preproc_path, cfg.digital_ocr_preprocess):
+            ocr_path = preproc_path
+            cached_img = cv2.imread(ocr_path)
+
+    # Split-ROI mode: when both integer and fractional sub-ROIs are set,
+    # OCR them separately and concatenate with "." before parsing. Needed
+    # for LCDs whose fractional digits are rendered in a smaller font and
+    # get dropped by Vision when included in a single wide ROI.
+    #
+    # Each region (int, frac, flow) is OCR'd in line mode by default, but
+    # switches to per-digit mode when the corresponding digit_count is
+    # configured. Per-digit is slower (N subprocess calls per region)
+    # but immune to line-recognition failure modes on small 7-segment
+    # glyphs — every sub-ROI is a one-character classification.
+    crops_dir = None
+    if cfg.digital_save_ocr_crops:
+        crops_dir = os.path.join(cfg.debug_dir, "ocr_crops")
+        ensure_dir(crops_dir)
+
+    # Per-digit lists for each region, filled in when the individual-digits
+    # path runs. The overlay labels each box with the recognised digit.
+    per_digit_lists = {"total_int": [], "total_frac": [], "flow": []}
+
+    def _read_region(roi, digit_count, region_label, digit_rois=None):
+        # Priority order:
+        #   1. explicit per-digit ROI list → user placed each cell
+        #   2. single ROI + digit_count > 0 → subdivide / auto-detect
+        #   3. single ROI + digit_count == 0 → line mode
+        # A region that's fully unconfigured returns None (caller skips).
+        prefix = f"{region_label}_{tag}"
+        if digit_rois:
+            joined, digits_list = read_region_individual_digits(
+                ocr, ocr_path, digit_rois,
+                upscale=max(1, cfg.digital_ocr_upscale_factor),
+                crops_dir=crops_dir, crops_prefix=prefix, log=log,
+                cached_img=cached_img,
+            )
+            per_digit_lists[region_label] = digits_list
+            return joined
+        if not roi:
+            return None
+        if digit_count > 0:
+            return read_region_per_digit(
+                ocr, ocr_path, roi, digit_count,
+                cfg.digital_per_digit_inset,
+                auto_detect=cfg.digital_per_digit_auto_detect,
+                upscale=max(1, cfg.digital_ocr_upscale_factor),
+                crops_dir=crops_dir, crops_prefix=prefix,
+                log=log,
+            )
+        line_result = ocr.read_line(ocr_path, roi)
+        log.debug("line[%s %s] roi=[%.4f,%.4f,%.4f,%.4f] → %r",
+                  region_label, tag, roi[0], roi[1], roi[2], roi[3], line_result)
+        return line_result
+
+    raw_total_int = None
+    raw_total_frac = None
+    # Split mode is active when ANY of these are configured on either side:
+    #   - explicit per-digit list for int/frac
+    #   - or the single-ROI + digit_count pair for int/frac
+    split_int_active = bool(cfg.digital_total_int_digits) or bool(cfg.digital_total_int_roi)
+    split_frac_active = bool(cfg.digital_total_frac_digits) or bool(cfg.digital_total_frac_roi)
+    if split_int_active and split_frac_active:
+        raw_total_int = _read_region(cfg.digital_total_int_roi,
+                                     cfg.digital_total_int_digit_count,
+                                     "total_int",
+                                     digit_rois=cfg.digital_total_int_digits) or ""
+        raw_total_frac = _read_region(cfg.digital_total_frac_roi,
+                                      cfg.digital_total_frac_digit_count,
+                                      "total_frac",
+                                      digit_rois=cfg.digital_total_frac_digits) or ""
+        raw_total = f"{raw_total_int}.{raw_total_frac}"
+    else:
+        raw_total = _read_region(cfg.digital_total_roi, 0, "total")
+    # Flow line is optional. If the user configured only rois.digital.total
+    # (typical when flash glare forces alignment to favour the total line),
+    # skip the flow OCR call entirely and publish only the delta-based rate.
+    flow_active = flow_tracked(cfg)
+    raw_flow = _read_region(cfg.digital_flow_roi,
+                            cfg.digital_flow_digit_count,
+                            "flow",
+                            digit_rois=cfg.digital_flow_digits) if flow_active else None
+
+    state.update({
+        "frame": aligned_img,
+        "aligned_ok": aligned_ok,
+        "raw_total": raw_total,
+        "raw_total_int": raw_total_int,
+        "raw_total_frac": raw_total_frac,
+        "raw_flow": raw_flow,
+        "total_int_digits_list": list(per_digit_lists["total_int"] or []),
+        "total_frac_digits_list": list(per_digit_lists["total_frac"] or []),
+        "flow_digits_list": list(per_digit_lists["flow"] or []),
+    })
+    if not is_valid_digital_view(raw_total, raw_flow, cfg):
+        state["reason"] = "wrong_view"
+        return state
+    total = parse_digital_total(raw_total, cfg.digital_total_regex)
+    # The flow line never costs the total: an unreadable flow is just None.
+    flow = parse_digital_flow(raw_flow, cfg.digital_flow_regex) if flow_active else None
+    state["total"] = total
+    state["flow_m3h"] = flow
+    state["litres"] = to_litres(total) if total is not None and math.isfinite(total) else None
+    state["reason"] = "numeric" if total is not None else "parse_failed"
+    return state
+
+
 def run_digital_cycle(cfg, ocr, aligner, session, prev_total, log,
                       sleep=time.sleep, on_attempt=None, prev_ts=None,
-                      gate=None, phase=None, clock=time.monotonic, wall=time.time):
-    """Capture + OCR one digital-meter reading, retrying on wrong-view frames.
+                      gate=None, phase=None, clock=time.monotonic, wall=time.time,
+                      corpus=None, stats=None):
+    """Capture + OCR one digital-meter reading, retrying until one is readable.
 
-    The LCD auto-cycles between a numeric view and two diagnostic views. A
-    single capture has roughly a 53% chance of hitting the numeric view, so we
-    take up to (cfg.digital_max_retries + 1) captures per cycle, spaced by
-    cfg.digital_retry_delay_sec (which must exceed the longest diag-view dwell
-    so successive captures don't phase-lock onto the same wrong view).
+    The LCD auto-cycles between a numeric view and two diagnostic views, so a
+    capture can land on the wrong one. Up to (cfg.digital_max_retries + 1)
+    attempts are made. With a confident `phase` (ViewPhase) a retry happens at
+    once while the numeric view lasts, and otherwise waits for the next numeric
+    window; without one, attempts are cfg.digital_retry_delay_sec apart (which
+    must exceed the longest diagnostic dwell).
 
     Always returns a result dict, never None. The dict has the shape:
         {"success": bool,
-         "reason":  "ok" | "wrong_view" | "parse_failed" | "validate_failed" | "no_frame",
+         "reason":  "ok" | "wrong_view" | "parse_failed" | "validate_failed"
+                    | "implausible" | "unstable" | "align_failed" | "no_frame",
          "frame":   ndarray | None,           # None only when every capture failed
          "aligned_ok": bool,
          "raw_total": str | None,
          "raw_flow":  str | None,
          "total":     float | None,
          "flow_m3h":  float | None}
+    plus "litres" (int), "ts" (wall-clock exposure time), "t_frame" (monotonic
+    exposure time), "gate_detail", "resolved" and "jpeg" (raw bytes).
     On failure the dict mirrors the LAST attempt's state so the caller can
-    still draw a debug overlay (showing the ROI box + raw OCR + reject reason)
-    — previously the function returned None on failure and the overlay path
-    was skipped entirely, which left users without visual diagnostics.
+    still draw a debug overlay (ROI box + raw OCR + reject reason).
+
+    With a `gate` (ReadingGate), plausibility is the gate's call and a parsed
+    reading ends the cycle whatever the gate thinks of it: it is evidence for a
+    confirmation, a burst or a rebaseline, and a later attempt that lands on a
+    diagnostic view must not throw it away (2026-12-06). The caller runs
+    `gate.evaluate` on it. Without a gate the legacy
+    `validate_digital_reading(prev_total, ...)` applies.
+
+    A changed value is photographed again in the same numeric window
+    (cfg.digital_verify_changes): a frame taken while the LCD switches digits
+    shows both at once, and 3+4 or 5+7 is exactly a 9. Photos that disagree
+    are settled by a third; if none agree the attempt counts as "unstable".
+
+    When every attempt left one or two cells unreadable, the gate may complete
+    the reading from the held total (`resolved`, see ReadingGate.resolve).
 
     `on_attempt` is an optional callable invoked after each attempt with the
-    current state dict (same shape as the final return, but mutated per
-    attempt). The main loop uses it to write the debug overlay every
-    attempt rather than once per cycle — so users diagnosing wrong-view /
-    parse-failed cycles see the overlay JPEG refreshed every ~retry_delay
-    seconds instead of every ~interval seconds. Callback exceptions are
-    logged and swallowed to keep the cycle running.
-
-    `sleep` is injected so tests can run this loop without real sleeps.
-
-    With a `gate` (ReadingGate), plausibility is the gate's call: a parsed
-    reading the gate would not accept now ends the attempt with reason
-    "implausible" (and is retried); the caller then runs `gate.evaluate` on
-    the final result so candidates / backward runs are recorded. Without a
-    gate the legacy `validate_digital_reading(prev_total, ...)` applies.
-
-    With a `phase` (ViewPhase), every labelled frame (numeric / diagnostic)
-    refines the LCD rotation estimate, and a wrong-view retry waits for the
-    next numeric window instead of a fixed retry delay once the phase is known.
-
-    Extra result keys: "litres" (int), "ts" (wall-clock exposure time),
-    "t_frame" (monotonic exposure time), "gate_detail" (str, on implausible).
+    current state dict; exceptions in it are logged and swallowed. `sleep`,
+    `clock` and `wall` are injected so tests run without real time.
     """
     def _notify(state):
         if on_attempt is None:
@@ -3116,306 +3611,197 @@ def run_digital_cycle(cfg, ocr, aligner, session, prev_total, log,
         except Exception as e:
             log.warning("on_attempt callback failed: %s", e)
 
-    attempts = cfg.digital_max_retries + 1
-    last = {
-        "success": False,
-        "reason": "no_frame",
-        "frame": None,
-        "aligned_ok": False,
-        "raw_total": None,
-        "raw_total_int": None,
-        "raw_total_frac": None,
-        "raw_flow": None,
-        "total_int_digits_list": [],
-        "total_frac_digits_list": [],
-        "flow_digits_list": [],
-        "total": None,
-        "flow_m3h": None,
-        "litres": None,
-        "ts": None,
-        "t_frame": None,
-        "gate_detail": None,
-    }
+    def _count(key):
+        if stats is not None:
+            stats.add(key)
 
-    def _retry_wait():
-        if phase is not None and phase.confident():
-            now_m = clock()
-            nxt = phase.next_start(now_m)
-            if nxt is not None:
-                return min(max(0.0, nxt - now_m), phase.period)
-        return cfg.digital_retry_delay_sec
+    def _keep(state, reason, **throttle):
+        if corpus is not None:
+            corpus.save(state.get("jpeg"), reason, state.get("ts"),
+                        digits=_state_cells(state) or state.get("raw_total"),
+                        held_l=gate.last_l if gate is not None else None, **throttle)
 
-    cycle_start = clock()
-    start_source = phase.begin_cycle(cycle_start) if phase is not None else None
-
-    def _label(label):
-        if phase is not None:
-            if attempt == 0:
-                phase.first_attempt(t_frame, label, start_source, log)
-            if "t_frame" in stamp:
-                phase.note_lead(t_frame - t_attempt)
-
-    def _finish(result):
-        if phase is not None:
-            phase.summary(clock(), log)
-        return result
-
-    budget = getattr(cfg, "digital_cycle_budget_sec", 45.0)
-    for attempt in range(attempts):
-        t_attempt = clock()
-        if attempt > 0 and budget and t_attempt - cycle_start > budget:
-            log.warning("Cycle budget %.0fs exceeded after %d attempts", budget, attempt)
-            break
+    def _photo(tag):
+        """One capture → state dict, or None when the camera gave no frame."""
         stamp = {}
+        t_start = clock()
         frame = capture_frame(cfg, session, log, stamp=stamp)
         if frame is None:
-            # Capture failure is distinct from wrong view; fall back to the loop's
-            # outer retry_backoff_sec rather than the digital retry spacing.
-            if attempt < attempts - 1:
-                sleep(cfg.retry_backoff_sec)
+            return None
+        t_frame = stamp.get("t_frame", clock())
+        ts = wall() - (clock() - t_frame)
+        state = read_digital_frame(cfg, ocr, aligner, frame, log, tag)
+        state.update({"t_frame": t_frame, "ts": ts, "jpeg": stamp.get("jpeg")})
+        state["_lead"] = t_frame - t_start if "t_frame" in stamp else None
+        return state
+
+    immediate_retry_used = False
+
+    def _retry_wait(fallback, min_wait=0.0):
+        """Seconds until the next useful photo."""
+        nonlocal immediate_retry_used
+        if phase is None or not phase.confident():
+            return fallback
+        now_m = clock()
+        nxt = phase.next_start(now_m + min_wait)
+        if nxt is not None and nxt - now_m < 1.0:
+            # Still inside the numeric window. One immediate second chance per
+            # cycle; if that fails too, the next rotation is a fresh look.
+            if immediate_retry_used:
+                nxt = phase.next_start(now_m + max(min_wait, phase.period / 2.0))
+            immediate_retry_used = True
+        if nxt is None:
+            return fallback
+        return min(max(0.0, nxt - now_m), 1.5 * phase.period)
+
+    def _verify(first):
+        """Photograph a changed value again. Returns (state, agreed); agreed is
+        None when no second look was possible."""
+        def agree(a, b):
+            step = b["litres"] - a["litres"]
+            return 0 <= step <= gate._bound(gate.burst_max_lpm, b["ts"] - a["ts"])
+        shots = [first]
+        for n in (2, 3):
+            if phase is not None and phase.confident():
+                nxt = phase.next_start(clock())
+                if nxt is None or nxt - clock() > 1.0:
+                    break           # the numeric view is about to end
+            s = _photo(f"v{n}")
+            if s is None or s["litres"] is None:
+                continue
+            for earlier in reversed(shots):
+                if agree(earlier, s):
+                    return s, True
+            shots.append(s)
+        if len(shots) == 1:
+            return first, None
+        for s in shots:
+            _keep(s, "disagree")
+        return shots[-1], False
+
+    attempts = cfg.digital_max_retries + 1
+    last = dict(_NO_PHOTO)
+    cycle_start = clock()
+    start_source = phase.begin_cycle(cycle_start) if phase is not None else None
+    _count("cycles")
+
+    def _finish(result):
+        _count(result["reason"] if result["reason"] != "validate_failed" else "implausible")
+        if phase is not None:
+            phase.summary(clock(), log)
+        if stats is not None:
+            stats.summary(clock(), log)
+        result.pop("_lead", None)
+        return result
+
+    best_partial = None
+    budget = getattr(cfg, "digital_cycle_budget_sec", 45.0)
+    for attempt in range(attempts):
+        final = attempt == attempts - 1
+        if attempt > 0 and budget and clock() - cycle_start > budget:
+            log.warning("Cycle budget %.0fs exceeded after %d attempts", budget, attempt)
+            break
+        state = _photo(f"a{attempt + 1}")
+        if state is None:
+            # Capture failure is distinct from wrong view.
+            if not final:
+                sleep(_retry_wait(cfg.retry_backoff_sec, min_wait=cfg.retry_backoff_sec))
             continue
 
-        t_frame = stamp.get("t_frame", clock())
-        wall_ts = wall() - (clock() - t_frame)
-        last.update({"t_frame": t_frame, "ts": wall_ts, "litres": None,
-                     "gate_detail": None})
+        label = state["reason"]
+        if phase is not None:
+            if attempt == 0:
+                phase.first_attempt(state["t_frame"], label, start_source, log)
+            if state["_lead"] is not None:
+                phase.note_lead(state["_lead"])
+        last = state
+        cells = _state_cells(state)
 
-        if aligner is not None:
-            aligned_img, _, aligned_ok = aligner.align(frame)
-            if not aligned_ok:
-                # ROIs are drawn in the reference frame: OCR on an unaligned
-                # frame reads the wrong pixels, so don't try.
-                last.update({"frame": frame, "aligned_ok": False,
-                             "raw_total": None, "raw_flow": None,
-                             "total": None, "flow_m3h": None,
-                             "reason": "align_failed"})
-                _label("align_failed")
-                _notify(last)
-                if attempt < attempts - 1:
-                    sleep(cfg.digital_retry_delay_sec)
-                continue
-        else:
-            aligned_img, aligned_ok = frame, False
+        if label == "align_failed":
+            _keep(state, "align_failed", every_sec=600.0)
+            _notify(state)
+            if not final:
+                sleep(_retry_wait(cfg.digital_retry_delay_sec))
+            continue
 
-        # OCR input comes from the aligned image in memory; path-based OCR
-        # helpers get a working copy written here, never the optional debug
-        # file (aligned_last.jpg exists only when write_debug_aligned is on).
-        ocr_path = cfg.image_path
-        if aligned_ok:
-            ocr_path = cfg.image_path + ".aligned.jpg"
-            cv2.imwrite(ocr_path, aligned_img)
-        cached_img = aligned_img
-
-        # Optional contrast preprocessing before OCR. When enabled, writes a
-        # preprocessed copy and redirects OCR calls to it. Fallthrough on
-        # failure — better to OCR the raw frame than to skip the cycle.
-        if cfg.digital_ocr_preprocess and cfg.digital_ocr_preprocess != "none":
-            preproc_path = ocr_path + ".preproc.jpg"
-            if apply_ocr_preprocess(ocr_path, preproc_path, cfg.digital_ocr_preprocess):
-                ocr_path = preproc_path
-                cached_img = cv2.imread(ocr_path)
-
-        # Split-ROI mode: when both integer and fractional sub-ROIs are set,
-        # OCR them separately and concatenate with "." before parsing. Needed
-        # for LCDs whose fractional digits are rendered in a smaller font and
-        # get dropped by Vision when included in a single wide ROI.
-        #
-        # Each region (int, frac, flow) is OCR'd in line mode by default, but
-        # switches to per-digit mode when the corresponding digit_count is
-        # configured. Per-digit is slower (N subprocess calls per region)
-        # but immune to line-recognition failure modes on small 7-segment
-        # glyphs — every sub-ROI is a one-character classification.
-        crops_dir = None
-        if cfg.digital_save_ocr_crops:
-            crops_dir = os.path.join(cfg.debug_dir, "ocr_crops")
-            ensure_dir(crops_dir)
-
-        # Load the aligned/preprocessed frame ONCE per attempt and pass
-        # it through to every per-digit classifier call. Saves ~14
-        # redundant disk reads + JPEG decodes per attempt on a typical
-        # 6-int + 3-frac + 5-flow meter. Classical 7-seg classification
-        # is the only consumer that needs the pixels in-memory; line and
-        # subdivision modes still go through the Swift OCR binary by
-        # path. (`cached_img` is set above: the aligned frame in memory, or
-        # the preprocessed copy.)
-
-        # Captured per-digit lists for each region, filled in by
-        # `_read_region` when the individual-digits path runs. Used by
-        # the overlay to label each box with the recognised digit; empty
-        # for line / subdivision paths since those don't expose per-box
-        # results.
-        per_digit_lists = {"total_int": [], "total_frac": [], "flow": []}
-
-        def _read_region(roi, digit_count, region_label, digit_rois=None):
-            # Priority order:
-            #   1. explicit per-digit ROI list → user placed each cell
-            #   2. single ROI + digit_count > 0 → subdivide / auto-detect
-            #   3. single ROI + digit_count == 0 → line mode
-            # A region that's fully unconfigured returns None (caller skips).
-            prefix = f"{region_label}_a{attempt + 1}"
-            if digit_rois:
-                joined, digits_list = read_region_individual_digits(
-                    ocr, ocr_path, digit_rois,
-                    upscale=max(1, cfg.digital_ocr_upscale_factor),
-                    crops_dir=crops_dir, crops_prefix=prefix, log=log,
-                    cached_img=cached_img,
-                )
-                per_digit_lists[region_label] = digits_list
-                return joined
-            if not roi:
-                return None
-            if digit_count > 0:
-                return read_region_per_digit(
-                    ocr, ocr_path, roi, digit_count,
-                    cfg.digital_per_digit_inset,
-                    auto_detect=cfg.digital_per_digit_auto_detect,
-                    upscale=max(1, cfg.digital_ocr_upscale_factor),
-                    crops_dir=crops_dir, crops_prefix=prefix,
-                    log=log,
-                )
-            line_result = ocr.read_line(ocr_path, roi)
-            log.debug("line[%s a%d] roi=[%.4f,%.4f,%.4f,%.4f] → %r",
-                      region_label, attempt + 1,
-                      roi[0], roi[1], roi[2], roi[3], line_result)
-            return line_result
-
-        raw_total_int = None
-        raw_total_frac = None
-        # Split mode is active when ANY of these are configured on either side:
-        #   - explicit per-digit list for int/frac
-        #   - or the single-ROI + digit_count pair for int/frac
-        split_int_active = bool(cfg.digital_total_int_digits) or bool(cfg.digital_total_int_roi)
-        split_frac_active = bool(cfg.digital_total_frac_digits) or bool(cfg.digital_total_frac_roi)
-        if split_int_active and split_frac_active:
-            raw_total_int = _read_region(cfg.digital_total_int_roi,
-                                         cfg.digital_total_int_digit_count,
-                                         "total_int",
-                                         digit_rois=cfg.digital_total_int_digits) or ""
-            raw_total_frac = _read_region(cfg.digital_total_frac_roi,
-                                          cfg.digital_total_frac_digit_count,
-                                          "total_frac",
-                                          digit_rois=cfg.digital_total_frac_digits) or ""
-            raw_total = f"{raw_total_int}.{raw_total_frac}"
-        else:
-            raw_total = _read_region(cfg.digital_total_roi, 0, "total")
-        # Flow line is optional. If the user configured only rois.digital.total
-        # (typical when flash glare forces alignment to favour the total line),
-        # skip the flow OCR call entirely and publish only the delta-based rate.
-        flow_active = flow_tracked(cfg)
-        raw_flow = _read_region(cfg.digital_flow_roi,
-                                cfg.digital_flow_digit_count,
-                                "flow",
-                                digit_rois=cfg.digital_flow_digits) if flow_active else None
-
-        last.update({
-            "frame": aligned_img,
-            "aligned_ok": aligned_ok,
-            "raw_total": raw_total,
-            "raw_total_int": raw_total_int,
-            "raw_total_frac": raw_total_frac,
-            "raw_flow": raw_flow,
-            "total_int_digits_list": list(per_digit_lists.get("total_int") or []),
-            "total_frac_digits_list": list(per_digit_lists.get("total_frac") or []),
-            "flow_digits_list": list(per_digit_lists.get("flow") or []),
-            "total": None,
-            "flow_m3h": None,
-        })
-
-        if not is_valid_digital_view(raw_total, raw_flow, cfg):
+        if label == "wrong_view":
             # Retry details stay at DEBUG; view sync logs only the first miss
             # and an hourly rollup. Whole-cycle give-ups remain WARNING.
-            log.debug(
-                "Wrong display view (attempt %d/%d): total=%r flow=%r",
-                attempt + 1, attempts, raw_total, raw_flow,
-            )
-            last["reason"] = "wrong_view"
-            _label("wrong_view")
+            log.debug("Wrong display view (attempt %d/%d): total=%r flow=%r",
+                      attempt + 1, attempts, state["raw_total"], state["raw_flow"])
             if phase is not None:
-                int_cells = per_digit_lists["total_int"]
-                frac_cells = per_digit_lists["total_frac"]
-                cells = int_cells + frac_cells if int_cells and frac_cells else None
-                phase.observe(t_frame, numeric=False, cells=cells)
-            _notify(last)
-            if attempt < attempts - 1:
-                sleep(_retry_wait())
+                phase.observe(state["t_frame"], numeric=False, cells=cells or None)
+            _notify(state)
+            if not final:
+                sleep(_retry_wait(cfg.digital_retry_delay_sec))
             continue
 
-        total = parse_digital_total(raw_total, cfg.digital_total_regex)
-        # Flow is parsed whenever EITHER the legacy flow_roi or the
-        # per-digit flow_digits list is configured — i.e. whenever the
-        # pipeline actually read something for the flow line.
-        flow = (parse_digital_flow(raw_flow, cfg.digital_flow_regex)
-                if flow_active else None)
-        last["total"] = total
-        last["flow_m3h"] = flow
-
-        parse_ok = total is not None and (flow is not None or not flow_active)
-        if not parse_ok:
-            log.debug(
-                "Parse failed (attempt %d/%d): raw_total=%r raw_flow=%r parsed=(%s, %s)",
-                attempt + 1, attempts, raw_total, raw_flow, total, flow,
-            )
-            last["reason"] = "parse_failed"
-            _label("parse_failed")
-            _notify(last)
-            if attempt < attempts - 1:
-                sleep(cfg.digital_retry_delay_sec)
+        if label == "parse_failed":
+            log.debug("Parse failed (attempt %d/%d): raw_total=%r raw_flow=%r",
+                      attempt + 1, attempts, state["raw_total"], state["raw_flow"])
+            if cells:
+                if stats is not None:
+                    stats.blanks(cells)
+                if 1 <= sum(1 for c in cells if not c) <= 2:
+                    # Seven or more digits: this is the numeric view.
+                    if phase is not None and len(cells) >= 9:
+                        phase.observe(state["t_frame"], numeric=True)
+                    best_partial = state
+            _keep(state, "parse_failed", every_sec=600.0,
+                  key="parse_failed" + "".join("_" if not c else "d" for c in cells))
+            _notify(state)
+            if not final:
+                sleep(_retry_wait(cfg.digital_retry_delay_sec))
             continue
 
-        _label("numeric")
         if phase is not None:
-            phase.observe(t_frame, numeric=True)
-        if gate is not None:
-            litres = to_litres(total) if total is not None and math.isfinite(total) else None
-            last["litres"] = litres
-            sane = litres is not None and validate_digital_reading(total, flow, None, cfg)
-            dec = gate.preview(litres, wall_ts) if sane else None
-            if dec is None or not dec.accepted:
-                last["reason"] = "implausible" if sane else "validate_failed"
-                last["gate_detail"] = dec.detail if dec is not None else None
-                log.debug("Rejected (attempt %d/%d): raw_total=%r parsed=%s %s",
-                          attempt + 1, attempts, raw_total, total,
-                          last["gate_detail"])
-                _notify(last)
-                if attempt < attempts - 1:
-                    sleep(cfg.digital_retry_delay_sec)
-                continue
-        elif not validate_digital_reading(total, flow, prev_total, cfg,
-                                          prev_ts=prev_ts, now=time.time()):
-            log.debug(
-                "Validate failed (attempt %d/%d): raw_total=%r raw_flow=%r "
-                "parsed=(%s, %s) prev=%s",
-                attempt + 1, attempts, raw_total, raw_flow, total, flow, prev_total,
-            )
-            last["reason"] = "validate_failed"
-            _notify(last)
-            if attempt < attempts - 1:
-                sleep(cfg.digital_retry_delay_sec)
-            continue
+            phase.observe(state["t_frame"], numeric=True)
 
-        result = {
-            "success": True,
-            "reason": "ok",
-            "frame": aligned_img,
-            "aligned_ok": aligned_ok,
-            "total": total,
-            "flow_m3h": flow,
-            "raw_total": raw_total,
-            "raw_total_int": raw_total_int,
-            "raw_total_frac": raw_total_frac,
-            "raw_flow": raw_flow,
-            "total_int_digits_list": list(per_digit_lists.get("total_int") or []),
-            "total_frac_digits_list": list(per_digit_lists.get("total_frac") or []),
-            "flow_digits_list": list(per_digit_lists.get("flow") or []),
-            "litres": last.get("litres") if gate is not None else to_litres(total),
-            "ts": wall_ts,
-            "t_frame": t_frame,
-            "gate_detail": None,
-        }
-        _notify(result)
-        return _finish(result)
+        if gate is None:
+            state["reason"] = "ok"
+            if not validate_digital_reading(state["total"], state["flow_m3h"], prev_total, cfg,
+                                            prev_ts=prev_ts, now=time.time()):
+                state["reason"] = "validate_failed"
+        elif not validate_digital_reading(state["total"], state["flow_m3h"], None, cfg):
+            state["reason"], state["litres"] = "validate_failed", None
+        else:
+            if (getattr(cfg, "digital_verify_changes", True) and gate.last_l is not None
+                    and state["litres"] != gate.last_l):
+                state, agreed = _verify(state)
+                last = state
+                if agreed is not None:
+                    _count("verified")
+                if agreed is False:
+                    _count("disagreed")
+                    state["reason"] = "unstable"
+                    state["gate_detail"] = "photos of a changed value disagree"
+                    state["litres"] = None
+            if state["litres"] is not None:
+                dec = gate.preview(state["litres"], state["ts"])
+                state["reason"] = "ok" if dec.accepted else "implausible"
+                state["gate_detail"] = None if dec.accepted else dec.detail
 
+        if state["reason"] in ("ok", "implausible"):
+            state["success"] = state["reason"] == "ok"
+            _notify(state)
+            return _finish(state)
+        log.debug("Rejected (attempt %d/%d): raw_total=%r parsed=%s %s",
+                  attempt + 1, attempts, state["raw_total"], state["total"],
+                  state["gate_detail"])
+        _notify(state)
+        if not final:
+            sleep(_retry_wait(cfg.digital_retry_delay_sec))
+
+    if best_partial is not None and gate is not None:
+        litres = gate.resolve(_state_cells(best_partial), best_partial["ts"])
+        if litres is not None:
+            _count("resolved")
+            best_partial.update(success=True, reason="ok", resolved=True, litres=litres,
+                                total=litres / 1000.0)
+            _notify(best_partial)
+            return _finish(best_partial)
     return _finish(last)
+
 
 def _hhmm_to_min(s: str) -> int:
     h, m = map(int, s.split(":"))
@@ -3479,44 +3865,54 @@ def _fmt_digits(result):
     return repr(result.get("raw_total"))
 
 
-def handle_digital_result(cfg, mqttc, gate, stale, result, log, now=None):
+def handle_digital_result(cfg, mqttc, gate, stale, result, log, now=None, corpus=None):
     """Publish / persist / mark availability for one digital cycle.
 
-    Runs the gate's (state-changing) evaluation on the cycle's final reading
-    when one was parsed — accepted readings are published (value retained,
-    QoS 1), saved to state.json and mark the reading fresh; anything else is
-    logged at WARNING with the evidence (digits, parsed litres, gate detail),
-    and availability drops to "offline" once no reading has been accepted for
-    `mqtt.stale_after_sec`. Returns the GateDecision or None.
+    Runs the gate's (state-changing) evaluation on the cycle's reading when
+    one was parsed — accepted readings are published (value retained, QoS 1),
+    saved to state.json and mark the reading fresh; anything else is logged at
+    WARNING with the evidence (digits, parsed litres, gate detail).
+    Availability drops to "offline" once no reading has been accepted for
+    `mqtt.stale_after_sec`, and the rate becomes unknown after two failed
+    cycles instead of freezing at its last value. Returns the GateDecision or
+    None.
     """
     now = time.time() if now is None else now
     reason = result.get("reason")
     litres = result.get("litres")
     ts = result.get("ts") or now
+    base = cfg.mqtt_main_topic
+    cells = _state_cells(result) or result.get("raw_total")
     dec = None
+    prev_l = gate.last_l
     if litres is not None and reason in ("ok", "implausible"):
-        prev_l, prev_ts = gate.last_l, gate.last_ts
-        dec = gate.evaluate(litres, ts)
+        dec = gate.evaluate(litres, ts, resolved=bool(result.get("resolved")))
     if dec is not None and dec.accepted:
         value_l = dec.litres
-        rate_lpm = 0.0
-        if (prev_l is not None and prev_ts is not None and ts > prev_ts
-                and value_l >= prev_l and dec.kind != "rebaseline"):
-            rate_lpm = (value_l - prev_l) / ((ts - prev_ts) / 60.0)
-        base = cfg.mqtt_main_topic
+        rate_lpm = gate.rate.lpm
+        gate.failures = 0
         mqttc.publish(f"{base}/main/value", f"{value_l / 1000.0:.3f}", retain=True, qos=1)
         mqttc.publish(f"{base}/main/rate", f"{rate_lpm / 1000.0:.6f}", retain=False)
         mqttc.publish(f"{base}/main/rate_lpm", f"{rate_lpm:.3f}", retain=False)
         flow_m3h = result.get("flow_m3h")
         if flow_m3h is not None:
             mqttc.publish(f"{base}/main/flow_m3h", f"{flow_m3h:.3f}", retain=False)
-        if dec.kind in ("rebaseline", "confirmed"):
-            log.warning("Publish (%s): total=%.3f m³ — %s", dec.kind, value_l / 1000.0, dec.detail)
+        if dec.kind in ("rebaseline", "confirmed", "burst"):
+            big = dec.kind == "rebaseline" and prev_l - value_l > 100
+            log.log(logging.ERROR if big else logging.WARNING,
+                    "Publish (%s): total=%.3f m³ — %s", dec.kind, value_l / 1000.0, dec.detail)
         elif prev_l is None or value_l != prev_l:
             delta = "baseline" if prev_l is None else f"Δ{(value_l - prev_l) / 1000.0:+.3f}"
-            log.info("Publish: total=%.3f m³ rate=%.3f L/min (%s)", value_l / 1000.0, rate_lpm, delta)
+            log.info("Publish: total=%.3f m³ rate=%.3f L/min (%s)%s", value_l / 1000.0, rate_lpm,
+                     delta, " resolved from " + _fmt_digits(result) if dec.kind == "resolved" else "")
         else:
             log.debug("Publish (steady): total=%.3f m³", value_l / 1000.0)
+        if corpus is not None:
+            if dec.kind in ("rebaseline", "burst", "confirmed", "resolved"):
+                corpus.save(result.get("jpeg"), dec.kind, ts, every_sec=60.0,
+                            digits=cells, held_l=prev_l, accepted_l=value_l)
+            elif dec.kind == "ok":
+                corpus.save_good(result.get("jpeg"), value_l, ts, cells, value_l != prev_l)
         save_json(cfg.state_path, {
             "total": value_l / 1000.0,
             "total_l": value_l,
@@ -3532,6 +3928,14 @@ def handle_digital_result(cfg, mqttc, gate, stale, result, log, now=None):
         log.warning("Giving up this cycle (reason=%s%s) digits=%s litres=%s %s — holding %s",
                     reason, kind, _fmt_digits(result), litres, detail,
                     "nothing" if gate.last_l is None else f"{gate.last_l / 1000.0:.3f} m³")
+        if corpus is not None:
+            corpus.save(result.get("jpeg"), dec.kind if dec is not None else f"giveup_{reason}",
+                        ts, every_sec=600.0 if dec is None else 60.0,
+                        digits=cells, litres=litres, held_l=gate.last_l, detail=detail)
+        gate.failures += 1
+        if gate.failures == 2:
+            for topic in ("rate", "rate_lpm"):
+                mqttc.publish(f"{base}/main/{topic}", "None", retain=False)
         mqttc.set_available(not stale.is_stale(now))
     return dec
 
@@ -3652,6 +4056,8 @@ def main(argv=None):
                        observation_slack_sec=cfg.view_observation_slack_sec)
              if cfg.meter_type == "digital" and cfg.view_sync_enabled else None)
     aligner = Aligner(cfg.align, log) if cfg.align.enabled else None
+    corpus = FrameCorpus(cfg.corpus_dir, cfg.corpus_max_frames, log)
+    stats = ReadingStats()
     session=requests.Session()
     mode_prev = None
 
@@ -3736,8 +4142,10 @@ def main(argv=None):
 
             result = run_digital_cycle(cfg, ocr, aligner, session, prev_total, log,
                                        on_attempt=_overlay_for_attempt,
-                                       prev_ts=prev_ts, gate=gate, phase=phase)
-            handle_digital_result(cfg, mqttc, gate, stale, result, log, now=time.time())
+                                       prev_ts=prev_ts, gate=gate, phase=phase,
+                                       corpus=corpus, stats=stats)
+            handle_digital_result(cfg, mqttc, gate, stale, result, log, now=time.time(),
+                                  corpus=corpus)
             if gate.last_l is not None:
                 prev_total = gate.last_l / 1000.0
                 prev_ts = gate.last_ts
@@ -3745,9 +4153,13 @@ def main(argv=None):
             # Overlay drawing lives in the _overlay_for_attempt callback so
             # each retry attempt refreshes overlay_latest.jpg + MQTT camera.
 
-            # Subtract work already done; after an overrun, schedule from NOW
-            # rather than aiming at a numeric window that has already passed.
-            next_start = max(t0_mono + target_interval, time.monotonic())
+            # A reading that waits for confirmation is worth the fast interval,
+            # also during quiet hours. After an overrun leave a short pause: two
+            # cycles back to back would photograph the same display twice.
+            if gate.pending:
+                target_interval = min(target_interval, cfg.interval_sec)
+            next_start = max(t0_mono + target_interval,
+                             time.monotonic() + min(10.0, target_interval / 2.0))
             if phase is not None:
                 aligned_start = phase.next_start(next_start) if phase.confident() else None
                 next_start = (aligned_start if aligned_start is not None
