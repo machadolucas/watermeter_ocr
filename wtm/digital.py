@@ -226,7 +226,7 @@ def read_digital_frame(cfg, ocr, aligner, frame, log, tag="a1", layout=None):
         "flow_digits_list": list(per_digit_lists["flow"] or []),
     })
     if _apply_layout(cfg, layout, state, aligned_img, log,
-                     moved=getattr(aligner, "pose", None) is not None):
+                     moved=getattr(aligner, "elsewhere", False)):
         raw_total = state["raw_total"]
     if layout is not None and state["raw_flow"] is not None:
         raw_flow, flow_active = state["raw_flow"], True
@@ -348,7 +348,8 @@ def run_digital_cycle(cfg, ocr, aligner, session, prev_total, log,
         state.update({"t_frame": t_frame, "ts": ts, "jpeg": stamp.get("jpeg")})
         state["_lead"] = t_frame - t_start if "t_frame" in stamp else None
         if state.pop("_differ", False):
-            _keep(state, "readers_differ", geo=state["geo"], every_sec=30.0)
+            _keep(state, "readers_differ", geo=state["geo"], classic=state.get("classic"),
+                  every_sec=30.0)
         return state
 
     immediate_retry_used = False
@@ -687,6 +688,7 @@ class DigitalService:
         """Self-alignment must never cost a reading: its errors end here."""
         try:
             pose = self.relocator.after_cycle(result, self.gate, dec)
+            self.align_errors = 0
         except Exception:
             self.align_errors += 1
             self.log.exception("Self-alignment failed (%d)", self.align_errors)

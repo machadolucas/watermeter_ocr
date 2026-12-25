@@ -188,6 +188,7 @@ class ReadingGate:
         self.climbing = []      # [(litres, ts)] run of too_fast readings that keep rising
         self.burst_lpm = None   # rate of the burst being followed, None otherwise
         self.superseded = None  # (litres, ts) given up by the last rebaseline
+        self.disputed = False   # a doubtful lower reading waits for one that settles it
         self.failures = 0       # cycles since the last accepted reading
         self.rate = RateEstimator()
         if last_l is not None and last_ts is not None:
@@ -357,7 +358,7 @@ class ReadingGate:
         Only totals the gate would accept at once are considered, the last two
         cells (10 L and 1 L) must be readable, and exactly one total must fit.
         """
-        if self.last_l is None or self.last_ts is None or self.backward:
+        if self.last_l is None or self.last_ts is None or self.backward or self.disputed:
             return None
         blanks = sum(1 for c in cells if not c)
         if len(cells) < 4 or not 1 <= blanks <= 2 or not cells[-1] or not cells[-2]:
@@ -374,6 +375,7 @@ class ReadingGate:
             return self._evaluate_resolved(litres, ts)
         dec = self._decide(litres, ts)
         if doubtful and dec.kind in ("backward", "rebaseline"):
+            self.disputed = True    # so the held total can't fill in blank cells either
             return GateDecision(False, "doubtful", None, f"{litres - self.last_l:+d} L, but the two "
                                                          "digit readers don't agree")
         if dec.accepted:
@@ -389,6 +391,7 @@ class ReadingGate:
                 self.burst_lpm = None
             self.last_l = dec.litres
             self.last_ts = self.last_full_ts = ts
+            self.disputed = False
             self.candidate = None
             self.backward = []
             self.climbing = []
@@ -412,7 +415,7 @@ class ReadingGate:
             return GateDecision(False, "unresolved", None,
                                 f"no fully readable frame for {since_full / 60.0:.0f} min")
         dec = self._decide(litres, ts)
-        if self.backward or dec.kind not in ("ok", "hold"):
+        if self.backward or self.disputed or dec.kind not in ("ok", "hold"):
             return GateDecision(False, "unresolved", None, dec.detail)
         self.last_l = dec.litres
         self.last_ts = ts

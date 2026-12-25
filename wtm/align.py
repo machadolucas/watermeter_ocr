@@ -30,6 +30,7 @@ class Aligner:
         self.orb=cv2.ORB_create(nfeatures=self.cfg.nfeatures)
         self.pose=None      # reference px -> px of the tracked frame, after a camera move
         self.last_H=None    # reference px -> px of the last aligned frame
+        self.elsewhere=False    # the tracked place isn't the one the config was made for
         self.golden=None
     def ensure_reference(self,img):
         if self.ref_img is not None: return True

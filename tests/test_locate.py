@@ -341,10 +341,21 @@ def test_doubtful_readings_never_lower_the_total():
     assert gate.evaluate(69960, 3000.0, doubtful=True).accepted
 
 
+def test_filled_in_digits_do_not_confirm_a_disputed_total():
+    gate = ReadingGate(last_l=69961, last_ts=0.0)
+    cells = list("0000") + ["", ""] + list("961")
+    assert gate.resolve(list("00006") + [""] + list("961"), 20.0) == 69961
+    assert gate.evaluate(69861, 40.0, doubtful=True).kind == "doubtful"
+    assert gate.resolve(list("00006") + [""] + list("961"), 60.0) is None
+    assert not gate.evaluate(69961, 80.0, resolved=True).accepted
+    assert gate.evaluate(69961, 100.0).accepted and gate.resolve(cells, 120.0) == 69961
+
+
 def _relocator(tmp_path, find, H=np.eye(3)):
     """A Relocator with a scripted search and simulated time."""
     class Aligner:
         pose = last_H = None
+        elsewhere = False
 
         def track(self, frame, H, window):
             self.pose = H
@@ -384,6 +395,62 @@ def test_the_right_place_is_not_adopted_again_and_again(tmp_path):
     assert not (tmp_path / "poses").exists() and not r.eager
     r.cycle("ok")
     assert r.heard[-1][0] == "tracking"
+
+
+def test_a_move_during_the_pause_is_searched_at_once(tmp_path):
+    where = [np.eye(3)]
+    r = _relocator(tmp_path, lambda: _pose(69954, where[0]))
+    r.cycle("ok")
+    for _ in range(60):
+        r.cycle("parse_failed")
+    assert r.heard[-1][0] == "lost" and r.next_try > r.now[0] + 600
+    where[0] = np.array([[1, 0, 40.0], [0, 1, 0], [0, 0, 1]])
+    for _ in range(6):
+        r.cycle("align_failed")
+    r.cycle("ok", H=where[0])
+    assert [s for s, _ in r.heard][-2:] == ["tracking", "moved"]
+
+
+@pytest.mark.parametrize("trouble", ["nothing to follow", "jumps about", "alignment keeps failing"])
+def test_found_but_never_read_is_reported_once(tmp_path, trouble):
+    n = []
+
+    def find():
+        n.append(1)
+        dx = 20.0 * (len(n) % 3) if trouble == "jumps about" else 30.0
+        return _pose(69954, np.array([[1, 0, dx], [0, 1, 0], [0, 0, 1]]))
+    r = _relocator(tmp_path, find)
+    if trouble == "nothing to follow":
+        r.aligner.track = lambda *a: False
+    for _ in range(180):
+        r.cycle("align_failed")
+    said = [s for s, _ in r.heard]
+    assert said.count("lost") == 1 and said[-1] == "lost" and said.index("lost") <= 30
+
+
+def test_only_an_accepted_reading_ends_lost(tmp_path):
+    r = _relocator(tmp_path, lambda: None)
+    for _ in range(60):
+        r.cycle("align_failed")
+    for _ in range(5):
+        r.cycle("implausible", decision=GateDecision(False, "backward", None))
+    assert r.heard[-1][0] == "lost" and not r.active
+    r.cycle("ok", decision=GateDecision(True, "rebaseline", 69950))
+    assert r.heard[-1][0] == "tracking"
+
+
+def test_back_before_a_reading_confirmed_the_new_place_is_no_news(tmp_path):
+    where = [np.array([[1, 0, 80.0], [0, 1, 0], [0, 0, 1]])]
+    r = _relocator(tmp_path, lambda: _pose(69954, where[0]))
+    r.cycle("ok")
+    for _ in range(5):
+        r.cycle("align_failed")
+    assert r.aligner.elsewhere
+    where[0] = np.eye(3)
+    for _ in range(6):
+        r.cycle("align_failed")
+    r.cycle("ok")
+    assert "moved" not in [s for s, _ in r.heard] and not r.aligner.elsewhere
 
 
 def test_total_the_gate_refuses_is_no_proof_of_the_place(tmp_path):

@@ -97,8 +97,9 @@ class Relocator:
     UNREAD_SEC = 300.0          # photos arrive, none readable
     REPORT_SEC = 900.0          # say so when still nothing is read
     SIGHTING_SEC = 150.0        # an unfinished proof ends when nothing follows
-    RIGHT_PLACE_PX = 3.0        # everyday alignment and search agree
+    RIGHT_PLACE_PX = 2.0        # everyday alignment and search agree; the readers' own reach
     RIGHT_PLACE_PAUSE = 3600.0
+    ELSEWHERE_PX = 15.0         # further than this from the reference is another view
     BLANKS = 4                  # digits the geometric reader misses when the boxes are off
     KEEP = 5
 
@@ -119,6 +120,7 @@ class Relocator:
         self.bad_since = None       # unreadable, or readable with the boxes off
         self.unread_since = None    # no reading at all
         self.sighted = None
+        self.paused_at = None       # place whose digits a new position can't make readable
         self.started = None
         self.attempts = 0
         self.next_try = 0.0
@@ -164,10 +166,18 @@ class Relocator:
             except self.UNUSABLE as e:
                 self.log.warning("Pose %s is unusable: %s", name, e)
                 continue
-            if frame is not None and self.aligner.track(frame, p[0], self.locator.window):
+            if frame is not None and self._track(frame, p[0]):
                 self.log.info("Camera position restored from %s", name)
                 return True
         return False
+
+    def _track(self, frame, H):
+        if not self.aligner.track(frame, H, self.locator.window):
+            return False
+        # The classic reader was tuned at the old place, so elsewhere the
+        # geometric one decides (wtm/digital.py).
+        self.aligner.elsewhere = pose_distance(H, np.eye(3), self.layout) > self.ELSEWHERE_PX
+        return True
 
     def save(self, frame, pose):
         os.makedirs(self.dir, mode=0o700, exist_ok=True)
@@ -217,11 +227,14 @@ class Relocator:
     def _start_over(self):
         self.fails, self.bad_since, self.started = 0, None, None
         self.attempts, self.next_try = 0, 0.0
-        self.judge.seen = []
+        self.judge.seen, self.paused_at = [], None
 
-    def _calm(self):
+    def _calm(self, accepted=True):
         self._start_over()
-        self._set("tracking")
+        if self.told == "lost" and not accepted:
+            self.state = "tracking"     # digits, but no reading yet: still nothing to say
+        else:
+            self._set("tracking")
 
     def _triggered(self, now):
         return (self.active or self.fails >= self.ALIGN_FAILS
@@ -256,8 +269,9 @@ class Relocator:
                 if not (self.state == "searching" and self.detail == "asked for"):
                     if self.active and self.news is None:
                         self.log.warning("The display is readable again without a new position")
-                    self._calm()
-                    if self.news is not None and (decision is None or decision.accepted):
+                    accepted = decision is None or decision.accepted
+                    self._calm(accepted)
+                    if self.news is not None and accepted:
                         news, self.news = self.news, None
                         if self.on_change is not None:
                             self.on_change("moved", news)
@@ -272,6 +286,8 @@ class Relocator:
             self.bad_since = now if self.bad_since is None else self.bad_since
             if not off and self.unread_since is None:
                 self.unread_since = now
+        if self.paused_at is not None and (self.fails >= self.ALIGN_FAILS or self._left(result)):
+            self.paused_at, self.next_try = None, 0.0       # the camera moved after all
         if not self._triggered(now) or now < self.next_try:
             return None
         if self.started is None:
@@ -280,6 +296,10 @@ class Relocator:
             self.log.warning("The display can't be read (%s); looking for it", why)
             self._set("searching", why)
         return self._search(result, gate, now)
+
+    def _left(self, result):
+        here = result.get("H") if result.get("aligned_ok") else None
+        return here is not None and pose_distance(here, self.paused_at, self.layout) > PoseJudge.SAME_PLACE_PX
 
     def _search(self, result, gate, now):
         self.attempts += 1
@@ -304,6 +324,7 @@ class Relocator:
             self.judge.seen = []
             self._back_off(now, "the display is in its place, but its digits can't be read",
                            self.RIGHT_PLACE_PAUSE)
+            self.paused_at = here
             return pose
         verdict = self.judge.add(pose, result.get("ts") or time.time(), gate)
         if verdict is not None:
@@ -312,10 +333,15 @@ class Relocator:
             self.sighted = now
             self.next_try = 0.0
             self._set("checking", f"{len(self.judge.seen)} photos agree")
+            if self._overdue(now):
+                self._set("lost", "the display is found, but its place keeps changing")
         else:
             self._back_off(now, f"the display shows {pose.litres / 1000:.3f} m³, which can't follow "
                                 f"the held {gate.last_l / 1000:.3f} m³")
         return pose
+
+    def _overdue(self, now):
+        return self.unread_since is not None and now - self.unread_since >= self.REPORT_SEC
 
     def _back_off(self, now, why, pause=None):
         """Nothing gained from this search: when is the next one, and has it
@@ -324,10 +350,10 @@ class Relocator:
         # A search costs up to 5 s of CPU: every cycle at first (somebody is
         # probably still holding the camera), then less and less often.
         self.next_try = now + (pause if pause is not None else 0.0 if waited < 180 else
-                               60.0 if waited < 3600 else 300.0 if waited < 6 * 3600 else 900.0)
+                               60.0 if waited < 3600 else 300.0)
         if self.unread_since is None:
             self._set("tracking")       # readings go on; there is nothing to report
-        elif now - self.unread_since >= self.REPORT_SEC:
+        elif self._overdue(now):
             self._set("lost", why)
         else:
             if pause is not None:       # be back in time to report
@@ -338,9 +364,9 @@ class Relocator:
         before = self.place if self.place is not None else \
             self.aligner.pose if self.aligner.pose is not None else np.eye(3)
         moved = pose_distance(pose.H, before, self.layout)
-        if not self.aligner.track(frame, pose.H, self.locator.window):
-            self.log.warning("Found the display, but nothing fixed around it to follow; searching on")
+        if not self._track(frame, pose.H):
             self.judge.seen = []
+            self._back_off(now, "the display is found, but nothing fixed around it to follow")
             return
         try:
             self.save(frame, pose)
@@ -348,8 +374,10 @@ class Relocator:
             self.log.warning("New camera position not saved: %s", e)
         detail = f"moved {moved:.0f} px, found after {now - self.started:.0f} s"
         self.log.warning("New camera position adopted: %s, %s", pose.text, detail)
-        # The same place seen anew (other light, say) is no news.
-        self.news = detail if moved > PoseJudge.SAME_PLACE_PX else self.news
+        # The same place seen anew (other light, say) is no news, nor is being
+        # back at the last place that gave a reading.
+        self.news = (detail if moved > PoseJudge.SAME_PLACE_PX else
+                     None if self.place is not None else self.news)
         self.shifts, self.shift_base = [], None
         self._start_over()
         self.state = "tracking"         # told once a reading confirms it
