@@ -211,6 +211,15 @@ def test_rollback_restores_the_launchd_job(env):
     assert plist.read_text() == "old job"
 
 
+def test_first_install_on_an_account_without_a_launchagents_folder(env):
+    plist = env["tmp"] / "Library" / "LaunchAgents" / "com.watermeter.ocr.plist"
+    env["env"]["PLIST"] = str(plist)
+    nb, no = _new_build(env)
+    r = _run(env, f"stage_release {nb} {no} && echo new job > $BIN_DIR/.staged/launchd.plist "
+                  "&& activate_release")
+    assert r.returncode == 0 and plist.read_text() == "new job\n"
+
+
 def test_rollback_restores_a_config_the_old_release_accepts(env):
     cfg = env["tmp"] / "app" / "config.yaml"
     old = cfg.read_text()

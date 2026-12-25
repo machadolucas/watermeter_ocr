@@ -144,6 +144,7 @@ activate_release() {
   done
   if [ -f "$staged/launchd.plist" ]; then
     if [ -f "$PLIST" ]; then cp -p "$PLIST" "$BIN_DIR/launchd.plist.prev"; fi
+    mkdir -p "$(dirname "$PLIST")"     # a new macOS account has no LaunchAgents folder
     mv -f "$staged/launchd.plist" "$PLIST"
   fi
   rmdir "$staged"
