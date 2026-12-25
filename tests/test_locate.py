@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import logging
 import warnings
+from datetime import datetime
 from pathlib import Path
 
 import cv2
@@ -200,7 +201,7 @@ def world(tmp_path, monkeypatch):
 @pytest.mark.parametrize("name", ["turn", "further, tilted"])
 def test_service_recovers_from_a_moved_camera_by_itself(world, name):
     world.run(3)
-    assert world.totals() and world.alignment() == []
+    assert world.totals() and world.alignment() == ["tracking"]
     world.scene.run_water(world.now["mono"], 6.0)       # somebody showers meanwhile
     world.scene.move(**MOVES[name])
     moved_at = world.now["mono"]
@@ -238,13 +239,27 @@ def test_covered_display_is_reported_and_resumes_by_itself(world):
     world.check_truth()
 
 
+def test_alignment_message_says_when_and_a_restart_replaces_an_old_one(world):
+    world.run(2)
+    world.scene.cover = (230, 90, 450, 240)
+    world.run(8)
+    assert world.alignment()[-1] == "searching"         # retained on the broker
+    world.scene.cover = None
+    world.start()
+    world.run(2)
+    assert world.alignment() == ["tracking"]
+    at, _, msg = [m for m in world.mqtt.msgs if m[1].endswith("/alignment")][0]
+    told = datetime.fromisoformat(json.loads(msg)["at"]).timestamp()
+    assert abs(told - (1_800_000_000.0 - 5000.0 + at)) < 2
+
+
 def test_dark_or_missing_photos_never_start_a_search(world):
     world.run(2)
     world.scene.light = 0.1
     world.run(12)
     world.dead = True
     world.run(12)
-    assert world.alignment() == []
+    assert world.alignment() == ["tracking"]
 
 
 def test_poses_of_another_reference_photo_are_ignored(world, tmp_path):

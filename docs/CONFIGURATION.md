@@ -357,7 +357,7 @@ With `alignment.auto_locate: true` the camera may be moved, turned or re-seated;
 - **Starts** when photos arrive but the display can't be aligned for 3 cycles, or can't be read for 5 minutes. Not for dark photos or an unreachable camera.
 - **Adopts** a new position after three photos, over at least two rotations of the display, that were each solved from scratch, agree on the place, and show totals that fit each other, the flow line and the held total. Until then the held total stands and nothing new is published.
 - **Remembers** the last five positions in `paths.pose_dir` and continues from the newest after a restart. A different `reference.jpg` makes them invalid.
-- **Reports** on `{mqtt.topic}/alignment` as JSON: `tracking`, `searching`, `checking`, `moved`, `lost`.
+- **Reports** on `{mqtt.topic}/alignment` as JSON: `tracking`, `searching`, `checking`, `moved`, `lost`. The message is retained and `at` holds its time, so an automation can ignore a replay.
 - **Limits:** the whole number row must be in the picture, sharp, and free of glare. Tested up to 25° rotation, 30 % size change and some tilt, and upside down. A new physical meter doesn't fit the held total: use `--reset-total`.
 
 Setting it up once, with the camera in place and a good `reference.jpg`:

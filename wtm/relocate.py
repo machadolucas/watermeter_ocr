@@ -94,6 +94,7 @@ class Relocator:
         self.judge = PoseJudge(layout)
         self.state = "tracking"     # tracking | searching | checking | lost
         self.detail = ""
+        self.told = None            # last state passed to on_change
         self.fails = 0
         self.bad_since = None
         self.started = None
@@ -165,8 +166,10 @@ class Relocator:
         return self.state != "tracking"
 
     def _set(self, state, detail=""):
-        changed = state != self.state
-        self.state, self.detail = state, detail
+        # Compared with what was told, not with the state before: after a restart
+        # the first reading replaces whatever the last process left on the topic.
+        changed = state != self.told
+        self.state, self.detail, self.told = state, detail, state
         if changed and self.on_change is not None:
             self.on_change(state, detail)
 
@@ -206,7 +209,7 @@ class Relocator:
         if not self._triggered(now) or now < self.next_try:
             return None
         if self.started is None:
-            self.started = now
+            self.started = now if self.bad_since is None else self.bad_since
             self.log.warning("The display can't be read (%s); looking for it", reason)
             self._set("searching", reason)
         return self._search(result, gate, now)

@@ -6,7 +6,7 @@ import logging
 import math
 import os
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 
 import cv2
 import numpy as np
@@ -664,8 +664,11 @@ class DigitalService:
                          on_change=self._alignment_changed)
 
     def _alignment_changed(self, state, detail):
+        # The message is retained, so a listener needs its time to tell news
+        # from a replay after a reconnect.
+        at = datetime.fromtimestamp(self.wall(), timezone.utc).isoformat(timespec="seconds")
         self.mqttc.publish(f"{self.cfg.mqtt_main_topic}/alignment",
-                           json.dumps({"state": state, "detail": detail}), retain=True, qos=1)
+                           json.dumps({"state": state, "detail": detail, "at": at}), retain=True, qos=1)
 
     def interval(self):
         """Seconds between cycles right now."""
