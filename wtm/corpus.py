@@ -35,6 +35,8 @@ class FrameCorpus:
             return None
         ts = time.time() if ts is None else ts
         key = key or reason
+        if key not in self._last and every_sec > 0:
+            self._last[key] = self._newest(reason, ts)      # a restart must not reset it
         last = self._last.get(key)
         if last is not None and 0 <= ts - last < every_sec:
             return None
@@ -54,6 +56,16 @@ class FrameCorpus:
             if self.log is not None:
                 self.log.warning("Corpus frame not saved: %s", e)
             return None
+
+    def _newest(self, reason, now):
+        """Time of the newest stored frame with this reason, or None."""
+        tail = "_" + re.sub(r"[^a-z0-9_]+", "_", reason.lower()) + ".jpg"
+        try:
+            times = [os.path.getmtime(os.path.join(self.dir, n)) for n in os.listdir(self.dir)
+                     if n.endswith(tail) and n[19:] == tail]
+        except OSError:
+            return None
+        return max((t for t in times if t <= now), default=None)
 
     def save_good(self, jpeg, litres, ts, cells, flowing):
         tenths = litres // 100 % 10

@@ -278,6 +278,13 @@ def test_corpus_is_capped_throttled_and_private(tmp_path):
     assert meta["held_l"] == 5 and meta["digits"] == ["1"]
 
 
+def test_corpus_throttle_survives_a_restart(tmp_path):
+    folder, now = str(tmp_path / "c"), W.time.time()
+    assert FrameCorpus(folder).save(b"x", "good_9", ts=now, every_sec=7 * 86400)
+    assert FrameCorpus(folder).save(b"x", "good_9", ts=now + 60, every_sec=7 * 86400) is None
+    assert FrameCorpus(folder).save(b"x", "good_1", ts=now + 60, every_sec=7 * 86400)
+
+
 def test_corpus_never_raises_and_can_be_off(tmp_path):
     blocked = tmp_path / "file"
     blocked.write_text("")
