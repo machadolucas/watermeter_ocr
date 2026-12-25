@@ -1,5 +1,7 @@
 # Visual Guide: Dial Detection Improvements
 
+This guide is about the red-pointer dials of a mechanical meter (`meter.type: mechanical`). A digital meter uses none of it; see [docs/CONFIGURATION.md § Digital meter](docs/CONFIGURATION.md#digital-meter).
+
 ## Before vs After
 
 ### BEFORE: Simple Center Assumption
@@ -24,7 +26,7 @@ Problem: If dial not perfectly centered in ROI,
 │  ROI (Auto-adjusted)│
 │                     │
 │     ┌─────┐         │
-│     │  ⊕  │ ← Detected center (Hough circles)
+│     │  ⊕  │ ← Detected center (needle hub, else Hough circle)
 │     │ ╱   │ ← Red needle detected by:
 │     └─────┘    1. Color (HSV red range)
 │   Actual dial   2. Edges (Hough lines)
@@ -55,14 +57,18 @@ Benefits:
                        ▼
           ┌────────────────────────┐
           │ Detect Dial Center     │
-          │ (Hough Circles)        │
+          │ (needle hub, else      │
+          │  Hough circle)         │
           └───┬──────────────┬─────┘
               │              │
-         Circle found?    No circle
+            Found?      Neither found
               │              │
               ▼              ▼
          (cx,cy,r)    (geometric center)
-         conf=1.0         conf=0.3
+       hub: conf=0.9      conf=0.3
+       (0.6 if its size
+       is unusual)
+       circle: 0.6-0.8
               │              │
               └──────┬───────┘
                      │
@@ -148,13 +154,20 @@ Final Confidence = needle_conf × (0.7 + 0.3 × center_conf)
                    Needle detection    Center detection
                    quality (0-1)       quality (0-1)
 
+needle_conf already includes the comparison with the last readings:
+  × 1.0  change below 1 unit
+  × 0.9  1-3 units, but it fits the trend
+  × 0.5  anything else
+
+center_conf: 0.9 or 0.6 (needle hub), 0.6-0.8 (circle), 0.3 (geometric)
+
 
 Example Calculations:
 
 1. Perfect detection:
    needle_conf = 1.0 (methods agree, good contours)
-   center_conf = 1.0 (circle found)
-   → 1.0 × (0.7 + 0.3 × 1.0) = 1.0 ✓ Excellent
+   center_conf = 0.9 (needle hub found)
+   → 1.0 × (0.7 + 0.3 × 0.9) = 0.97 ✓ Excellent
 
 2. Good detection, no circle:
    needle_conf = 0.9 (good needle, methods agree)
@@ -163,8 +176,8 @@ Example Calculations:
 
 3. Poor needle, good center:
    needle_conf = 0.4 (methods disagree)
-   center_conf = 1.0 (circle found)
-   → 0.4 × (0.7 + 0.3 × 1.0) = 0.4 ⚠ Warning
+   center_conf = 0.9 (needle hub found)
+   → 0.4 × (0.7 + 0.3 × 0.9) = 0.388 ⚠ Warning
 
 4. Both poor:
    needle_conf = 0.3 (barely detected)
@@ -189,27 +202,30 @@ Frame N+1: Adjusted ROI (smoothed)
 ┌────────────────────┐
 │                    │
 │     ┌────────┐     │
-│     │   ⊕    │     │ ← ROI shifted by
-│     │  ╱     │     │   (dx×α, dy×α) where α=0.3
+│     │   ⊕    │     │ ← ROI shifted towards the center,
+│     │  ╱     │     │   here by only 0.2 px (α=0.3)
 │     └────────┘     │
 │                    │
 └────────────────────┘
 
-Frame N+5: Converged
+Later frames: same small shift, no convergence
 ┌────────────────────┐
 │                    │
 │    ┌──────────┐    │
-│    │    ⊕     │    │ ← ROI now centered
-│    │   ╱      │    │   on dial
+│    │    ⊕     │    │ ← the angle is measured from ⊕,
+│    │   ╱      │    │   so the box needn't be centered
 │    └──────────┘    │
 │                    │
 └────────────────────┘
 
-Smoothing: new_x = x + (dx × α)
-           where α = smoothing_alpha (default 0.3)
+new_x = x + (dx_avg / image width) × w × α
+        x, w   = the ROI in the config
+        dx_avg = offset in px, averaged (70 % old, 30 % new)
+        α      = smoothing_alpha (default 0.3)
 
-Lower α = more stable, slower adaptation
-Higher α = faster adaptation, may jitter
+α sets the size of the shift, not its speed. A badly placed ROI
+or a moved camera isn't corrected here: redraw the ROI, or fix
+the alignment to the reference photo.
 ```
 
 ## Overlay Color Coding
@@ -236,7 +252,7 @@ Color Legend:
 🟡 Yellow: Confidence 40-70% (acceptable)
 🔴 Red:    Confidence < 40%  (warning!)
 
-⊕ Crosshair: Detected dial center
+⊕ Crosshair: Detected dial center (the middle of the box if none was found)
 ```
 
 ## Decision Tree: When to Trust Reading
@@ -284,7 +300,7 @@ Convert to HSV                     Convert to Grayscale
 │                                  │
 ▼                                  ▼
 Threshold red range                Canny edge detection
-(0-10° and 170-180° hue)           │
+(OpenCV hue 0-10 and 170-180)      │
 │                                  ▼
 ▼                                  Hough line transform
 Morphology operations              │
@@ -343,9 +359,10 @@ Frame 3: ●───────         Frame 3:    ●──
 Frame 4:  ●──────         Frame 4:     ●─
 Frame 5:   ●─────         Frame 5:      ●
 
-Slow convergence          Fast convergence
-Less jitter               May oscillate
-Better for stable setup   Better for drifting setup
+Smaller shift             Larger shift
+
+Neither centers the box on the dial or follows a moved camera,
+and the reading uses the detected center either way.
 
 
 Confidence Threshold Effect:
@@ -357,8 +374,8 @@ min_confidence_threshold = 0.4 (Default)
 
 min_confidence_threshold = 0.7 (Strict)
   → Warns frequently
-  → Only accepts high-quality readings
-  → May reject valid readings
+  → Every reading is still used: the threshold only decides
+    when a "Low confidence" warning is logged
 
 min_confidence_threshold = 0.2 (Lenient)
   → Rarely warns
@@ -375,11 +392,11 @@ Alignment: Perfect
 Dial: Clean, clear
 
 Result:
-- Circle detection: ✓ (conf = 1.0)
+- Center from the needle hub: ✓ (conf = 0.9)
 - Color detection: ✓ (conf = 0.95)
 - Edge detection: ✓ (conf = 0.90)
 - Methods agree: ✓
-- Final confidence: 0.975 🟢
+- Final confidence: 0.97 🟢
 
 ROI adjustment: Minimal (already centered)
 Warning: None
@@ -393,13 +410,13 @@ Alignment: 10 pixels off-center
 Dial: Clean
 
 Result:
-- Circle detection: ✓ (conf = 0.95)
+- Center from the needle hub: ✓ (conf = 0.9)
 - Color detection: ✓ (conf = 0.88)
 - Edge detection: ✓ (conf = 0.82)
 - Methods agree: ✓
-- Final confidence: 0.88 🟢
+- Final confidence: 0.97 🟢
 
-ROI adjustment: 3 pixels (smoothed)
+ROI adjustment: less than 1 pixel
 Warning: None
 Action: Trust reading, auto-centering
 ```
@@ -411,10 +428,10 @@ Alignment: Good
 Dial: Partially obscured by glare
 
 Result:
-- Circle detection: ✓ (conf = 1.0)
+- Circle detection: ✓ (conf = 0.8)
 - Color detection: ✗ (failed, glare)
 - Edge detection: ✓ (conf = 0.65)
-- Final confidence: 0.695 🟡
+- Final confidence: 0.61 🟡
 
 ROI adjustment: Minimal
 Warning: None (above threshold)
@@ -433,10 +450,11 @@ Result:
 - Color detection: ? (conf = 0.3)
 - Edge detection: ? (conf = 0.25)
 - Methods disagree
-- Final confidence: 0.237 🔴
+- Final confidence: 0.17 🔴
 
 ROI adjustment: None (conf too low)
 Warning: ⚠ Low confidence
-Action: Use previous reading
-Log: "Low confidence (0.24) for dial_0_1 - reading may be inaccurate"
+Action: Use the better method's reading. The previous reading is used
+        only when neither method finds a needle
+Log: "Low confidence (0.17) for dial dial_0_1 - reading may be inaccurate"
 ```
