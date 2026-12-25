@@ -328,6 +328,14 @@ def test_dropped_connection_is_retried_once_at_once(esphome):
     assert b.calls.count("photo") == 2 and b.calls[-1] == "off"
 
 
+def test_snapshot_mode_is_one_request(esphome):
+    esphome.esp32_capture_mode = "snapshot"
+    b, stamp = _Board(), {}
+    assert W.capture_frame(esphome, b, LOG, stamp=stamp) is not None
+    assert b.calls == ["photo"]
+    assert 0 <= W.time.monotonic() - stamp["t_frame"] < 0.5
+
+
 def test_trickling_body_hits_the_deadline(monkeypatch):
     now = [0.0]
     monkeypatch.setattr(W.time, "monotonic", lambda: now[0])

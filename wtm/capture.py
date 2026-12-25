@@ -9,6 +9,7 @@ import numpy as np
 import requests
 
 PHOTO_MAX_SEC = 15.0    # hard limit for receiving one image body
+SNAPSHOT_AGE_SEC = 0.15  # exposure to response headers in "snapshot" mode
 
 
 def _read_capped(r, cap, deadline=None):
@@ -51,6 +52,17 @@ def _fetch_jpeg(cfg, session, log, stamp=None):
     """
     base = cfg.esp32_base_url.rstrip("/")
     timeout = (cfg.esp32_connect_timeout_sec, cfg.image_timeout)
+    snapshot_url = cfg.esp32_snapshot_url or (base + ":8080/")
+    if cfg.esp32_capture_mode == "snapshot":
+        # The board lights the flash itself (capture_delay, on_capture_start /
+        # on_capture_end) and answers once the lit frame is there, so the
+        # exposure is just before the headers, not halfway through the request.
+        t_a = time.monotonic()
+        r = session.get(snapshot_url, timeout=timeout, stream=True)
+        r.raise_for_status()
+        if stamp is not None:
+            stamp["t_frame"] = time.monotonic() - SNAPSHOT_AGE_SEC
+        return _read_capped(r, cfg.max_image_bytes, t_a + PHOTO_MAX_SEC)
     if cfg.esp32_capture_mode != "esphome":
         t_a = time.monotonic()
         r = session.get(base + "/capture_with_flashlight", timeout=timeout, stream=True)
@@ -58,7 +70,6 @@ def _fetch_jpeg(cfg, session, log, stamp=None):
         if stamp is not None:
             stamp["t_frame"] = (t_a + time.monotonic()) / 2.0
         return _read_capped(r, cfg.max_image_bytes, t_a + PHOTO_MAX_SEC)
-    snapshot_url = cfg.esp32_snapshot_url or (base + ":8080/")
     maybe_lit = True
     try:
         try:

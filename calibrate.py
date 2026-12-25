@@ -520,7 +520,7 @@ def fetch_frame(cfg: "watermeter.Config", live: bool = False) -> bytes:
 def set_flash(cfg: "watermeter.Config", on: bool) -> None:
     """Switch the ESPHome flash LEDs; a no-op for AI-on-the-edge (it flashes per capture)."""
     if cfg.esp32_capture_mode != "esphome":
-        return
+        return      # AI-on-the-edge and "snapshot" boards light every photo themselves
     path = cfg.esp32_flash_on_path if on else cfg.esp32_flash_off_path
     requests.post(cfg.esp32_base_url.rstrip("/") + path, timeout=cfg.image_timeout).raise_for_status()
 

@@ -58,6 +58,7 @@ class Config:
     # "ai_on_the_edge": GET <base>/capture_with_flashlight (the firmware handles the LED).
     # "esphome": POST the flash light on via ESPHome's web_server REST API, wait for the
     # sensor's auto-exposure to settle, GET the esp32_camera_web_server snapshot, flash off.
+    # "snapshot": one GET; the ESPHome board switches its own flash around the photo.
     esp32_capture_mode:str="ai_on_the_edge"
     esp32_snapshot_url:str=""
     # No brightness param: the board applies its "Flash brightness" number on every turn-on.
@@ -590,7 +591,7 @@ def _validate_raw(raw):
     base = e.get("base_url")
     if base is not None and not (isinstance(base, str) and re.match(r"^https?://\S+$", base)):
         c.add("esp32.base_url", "must be an http:// or https:// URL", base)
-    c.enum("esp32.capture_mode", e.get("capture_mode"), ("ai_on_the_edge", "esphome"))
+    c.enum("esp32.capture_mode", e.get("capture_mode"), ("ai_on_the_edge", "esphome", "snapshot"))
     for k in ("snapshot_url", "flash_on_path", "flash_off_path"):
         c.string(f"esp32.{k}", e.get(k))
     c.num("esp32.flash_settle_sec", e.get("flash_settle_sec"), lo=0)

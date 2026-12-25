@@ -63,6 +63,7 @@ The service exits 78 (EX_CONFIG) before logging, MQTT or any network access when
 | Key | Default | Purpose |
 |---|---|---|
 | `esp32.base_url` | — | Base URL of the ESP32 camera. The service fetches `{base_url}/capture_with_flashlight`. |
+| `esp32.capture_mode` | `ai_on_the_edge` | `ai_on_the_edge`: `{base_url}/capture_with_flashlight`. `esphome`: flash on, wait, snapshot, flash off, over ESPHome's REST API. `snapshot`: one request to the snapshot server; the board switches its own flash with `capture_delay`, `on_capture_start` and `on_capture_end` (ESPHome 2026.12 or later). |
 | `processing.interval_sec` | `10` | Normal sampling interval. |
 | `processing.retry_backoff_sec` | `5` | Delay after a failed capture before retrying. |
 | `processing.image_path` | `/tmp/water_raw.jpg` | Where the fetched JPEG is cached. |
