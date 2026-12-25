@@ -32,6 +32,7 @@ class MqttClient:
                                    or f"{cfg.mqtt_main_topic}/status")
         self.available = False
         self.flow_from_layout = False   # the geometric reader reads the flow line
+        self._latest = {}               # topic -> (payload, retain, qos)
         try:
             self.client.will_set(self.availability_topic, "offline", qos=1, retain=True)
             self.client.reconnect_delay_set(min_delay=1, max_delay=60)
@@ -56,6 +57,7 @@ class MqttClient:
                 # Replace the LWT's retained "offline" (or confirm it) with the
                 # current freshness-derived state.
                 self._publish_availability()
+                self.resend()
             else:
                 self.connected = False
                 self.log.error(f"MQTT connect rejected rc={reason_code}")
@@ -84,6 +86,16 @@ class MqttClient:
     def ensure_connection(self):
         """Kept for callers; paho's loop thread owns reconnection."""
         self._ensure_loop()
+    def publish_state(self, t, p, retain=True, qos=1):
+        """Publish a state and remember it, so a reconnect can send it again.
+        Unchanged states are not repeated."""
+        if self._latest.get(t, (None,))[0] == p and self.connected:
+            return
+        self._latest[t] = (p, retain, qos)
+        self.publish(t, p, retain=retain, qos=qos)
+    def resend(self):
+        for t, (p, retain, qos) in list(self._latest.items()):
+            self.publish(t, p, retain=retain, qos=qos)
     def _publish_availability(self):
         self.publish(self.availability_topic,
                      "online" if self.available else "offline", retain=True, qos=1)

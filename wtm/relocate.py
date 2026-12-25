@@ -9,6 +9,10 @@ then nothing changes and the total is held.
 
 The golden reference photo and the layout are never touched, so errors can't
 add up over several moves. The last poses are kept in `pose_dir`.
+
+`on_change(state, detail)` hears "tracking", "searching", "checking", "moved"
+(only after a reading was accepted at the new place) and "lost" (no reading for
+15 min, with the reason; said once, until a reading ends it).
 """
 from __future__ import annotations
 
@@ -36,6 +40,7 @@ class PoseJudge:
     GAP_SEC = 15.0
     TTL_SEC = 900.0
     SAME_PLACE_PX = 4.0
+    MAX_BELOW_L = 100
 
     def __init__(self, layout):
         self.layout = layout
@@ -45,7 +50,8 @@ class PoseJudge:
         """Returns the pose to adopt, or None. Sightings that contradict the
         earlier ones start the collection again."""
         litres = pose.litres
-        if not self._fits_held_total(litres, ts, gate):
+        need = self._need(litres, ts, gate)
+        if need is None:
             self.seen = []
             return None
         if self.seen:
@@ -58,15 +64,23 @@ class PoseJudge:
                     or not self._fits_flow(litres - last_l, ts - last_ts, last_pose, pose)):
                 self.seen = []
         self.seen.append((ts, pose, litres))
-        if len(self.seen) >= self.COUNT and ts - self.seen[0][0] >= self.SPAN_SEC:
+        if len(self.seen) >= need[0] and ts - self.seen[0][0] >= need[1]:
             return max((p for _, p, _ in self.seen), key=lambda p: p.score)
         return None
 
-    @staticmethod
-    def _fits_held_total(litres, ts, gate):
+    def _need(self, litres, ts, gate):
+        """(sightings, seconds) that prove this total, None if it can't be true."""
         if gate.last_l is None or gate.last_ts is None:
-            return True
-        return -gate.slack_l <= litres - gate.last_l <= gate._bound(gate.max_flow_lpm, ts - gate.last_ts)
+            return self.COUNT, self.SPAN_SEC
+        step = litres - gate.last_l
+        if step > gate._bound(gate.max_flow_lpm, ts - gate.last_ts) or step < -self.MAX_BELOW_L:
+            return None
+        if step >= -gate.slack_l:
+            return self.COUNT, self.SPAN_SEC
+        # The held total can be a few litres too high after a misread. The gate
+        # would correct it from enough readings; ask the same proof of a place.
+        count, span = gate._rebaseline_need(-step)
+        return max(self.COUNT, count), max(self.SPAN_SEC, span)
 
     @staticmethod
     def _fits_flow(step, dt, a, b):
@@ -81,7 +95,11 @@ class PoseJudge:
 class Relocator:
     ALIGN_FAILS = 3             # cycles in a row
     UNREAD_SEC = 300.0          # photos arrive, none readable
-    REPORT_SEC = 900.0          # say so when still lost
+    REPORT_SEC = 900.0          # say so when still nothing is read
+    SIGHTING_SEC = 150.0        # an unfinished proof ends when nothing follows
+    RIGHT_PLACE_PX = 3.0        # everyday alignment and search agree
+    RIGHT_PLACE_PAUSE = 3600.0
+    BLANKS = 4                  # digits the geometric reader misses when the boxes are off
     KEEP = 5
 
     def __init__(self, locator: Locator, aligner, layout, pose_dir, golden_path, log,
@@ -95,8 +113,12 @@ class Relocator:
         self.state = "tracking"     # tracking | searching | checking | lost
         self.detail = ""
         self.told = None            # last state passed to on_change
+        self.news = None            # "moved ..." until a reading confirms it
+        self.place = None           # reference px -> photo px at the last good reading
         self.fails = 0
-        self.bad_since = None
+        self.bad_since = None       # unreadable, or readable with the boxes off
+        self.unread_since = None    # no reading at all
+        self.sighted = None
         self.started = None
         self.attempts = 0
         self.next_try = 0.0
@@ -106,8 +128,10 @@ class Relocator:
 
     # -- memory -------------------------------------------------------------
 
+    UNUSABLE = (OSError, ValueError, KeyError, TypeError, AttributeError)
+
     def _files(self):
-        if not os.path.isdir(self.dir):
+        if not os.path.isdir(self.dir) or not os.access(self.dir, os.R_OK | os.X_OK):
             return []
         return sorted(f for f in os.listdir(self.dir) if f.startswith("pose-") and f.endswith(".json"))
 
@@ -125,7 +149,7 @@ class Relocator:
         for name in reversed(self._files()):
             try:
                 p = self._load(name)
-            except (OSError, ValueError, KeyError):
+            except self.UNUSABLE:
                 continue
             if p is not None:
                 out.append(p[0])
@@ -137,7 +161,7 @@ class Relocator:
             try:
                 p = self._load(name)
                 frame = cv2.imread(p[1]) if p else None
-            except (OSError, ValueError, KeyError) as e:
+            except self.UNUSABLE as e:
                 self.log.warning("Pose %s is unusable: %s", name, e)
                 continue
             if frame is not None and self.aligner.track(frame, p[0], self.locator.window):
@@ -147,17 +171,26 @@ class Relocator:
 
     def save(self, frame, pose):
         os.makedirs(self.dir, mode=0o700, exist_ok=True)
+        # One entry per place: the memory is for the places before this one.
+        old = [n for n in self._files() if self._is_at(n, pose)]
         stem = "pose-" + datetime.now().strftime("%Y%m%d-%H%M%S-%f")
         cv2.imwrite(os.path.join(self.dir, stem + ".jpg"), frame, [int(cv2.IMWRITE_JPEG_QUALITY), 97])
         save_json(os.path.join(self.dir, stem + ".json"), {
             "golden": self.golden_id, "frame": stem + ".jpg", "H": np.asarray(pose.H).tolist(),
             "read": pose.text, "margin": round(pose.margin, 2)})
-        for name in self._files()[:-self.KEEP]:
+        for name in old + [n for n in self._files() if n not in old][:-self.KEEP]:
             for ext in (".json", ".jpg"):
                 try:
                     os.unlink(os.path.join(self.dir, name[:-5] + ext))
                 except FileNotFoundError:
                     pass
+
+    def _is_at(self, name, pose):
+        try:
+            p = self._load(name)
+        except self.UNUSABLE:
+            return False
+        return p is not None and pose_distance(p[0], pose.H, self.layout) <= PoseJudge.SAME_PLACE_PX
 
     # -- decisions ----------------------------------------------------------
 
@@ -165,18 +198,29 @@ class Relocator:
     def active(self):
         return self.state != "tracking"
 
+    @property
+    def eager(self):
+        """Searching, and the next photo is worth taking soon."""
+        return self.active and self.next_try <= self.clock()
+
     def _set(self, state, detail=""):
+        self.state, self.detail = state, detail
         # Compared with what was told, not with the state before: after a restart
         # the first reading replaces whatever the last process left on the topic.
-        changed = state != self.told
-        self.state, self.detail, self.told = state, detail, state
-        if changed and self.on_change is not None:
+        # "lost" stands until a reading ends it; one push is enough.
+        if state == self.told or (self.told == "lost" and state in ("searching", "checking")):
+            return
+        self.told = state
+        if self.on_change is not None:
             self.on_change(state, detail)
 
-    def _calm(self):
+    def _start_over(self):
         self.fails, self.bad_since, self.started = 0, None, None
         self.attempts, self.next_try = 0, 0.0
         self.judge.seen = []
+
+    def _calm(self):
+        self._start_over()
         self._set("tracking")
 
     def _triggered(self, now):
@@ -189,29 +233,52 @@ class Relocator:
         self.next_try = 0.0
         self._set("searching", "asked for")
 
-    def after_cycle(self, result, gate):
-        """Call once per finished cycle. Returns the pose found on this cycle's
-        photo, if any (it tells the caller the display showed numbers)."""
+    def _boxes_off(self, result):
+        """A small bump the everyday alignment absorbs badly can leave the boxes
+        10 px off. The classic reader then still returns nine digits, some of
+        them wrong; the geometric one sees that most aren't where they belong."""
+        geo = result.get("geo")
+        return geo is not None and geo["total"].count("_") >= self.BLANKS
+
+    def after_cycle(self, result, gate, decision=None):
+        """Call once per finished cycle with the gate's decision, if there was
+        one. Returns the pose found on this cycle's photo, if any (it tells the
+        caller the display showed numbers)."""
         now, reason = self.clock(), result.get("reason")
-        if reason in ("ok", "implausible"):     # digits are readable: the place is right
-            self._note_shift()
-            if not (self.state == "searching" and self.detail == "asked for"):
-                if self.active:
-                    self.log.warning("The display is readable again without a new position")
-                self._calm()
-                return None
+        refused = decision is not None and decision.kind in ("unresolved", "doubtful")
+        readable = reason in ("ok", "implausible") and not refused
+        off = readable and self._boxes_off(result)
+        if readable:
+            self.unread_since = None
+            if not off:                         # the place is right
+                self.place = result.get("H")
+                self._note_shift()
+                if not (self.state == "searching" and self.detail == "asked for"):
+                    if self.active and self.news is None:
+                        self.log.warning("The display is readable again without a new position")
+                    self._calm()
+                    if self.news is not None and (decision is None or decision.accepted):
+                        news, self.news = self.news, None
+                        if self.on_change is not None:
+                            self.on_change("moved", news)
+                    return None
         if reason in NO_PHOTO or result.get("raw_frame") is None:
             self.bad_since = None               # nothing to look at says nothing about the place
+            if not self.active:
+                self.unread_since = None
             return None
-        if reason in UNREADABLE:
+        if off or refused or reason in UNREADABLE:
             self.fails = self.fails + 1 if reason == "align_failed" else 0
             self.bad_since = now if self.bad_since is None else self.bad_since
+            if not off and self.unread_since is None:
+                self.unread_since = now
         if not self._triggered(now) or now < self.next_try:
             return None
         if self.started is None:
+            why = "digits out of place" if off else decision.kind if refused else reason
             self.started = now if self.bad_since is None else self.bad_since
-            self.log.warning("The display can't be read (%s); looking for it", reason)
-            self._set("searching", reason)
+            self.log.warning("The display can't be read (%s); looking for it", why)
+            self._set("searching", why)
         return self._search(result, gate, now)
 
     def _search(self, result, gate, now):
@@ -224,29 +291,53 @@ class Relocator:
         self.log.info("Search %d: %s (%.1f s)", self.attempts,
                       f"{pose.text} margin={pose.margin:.2f} residual={pose.residual:.1f}"
                       if pose is not None else "no display", took)
-        if found:
-            verdict = self.judge.add(pose, result.get("ts") or time.time(), gate)
-            if verdict is not None:
-                self._adopt(result["raw_frame"], pose, now)
-                return pose
-            self._set("checking", f"{len(self.judge.seen)}/{self.judge.COUNT} photos agree")
-            self.next_try = 0.0
+        if not found:
+            if self.judge.seen and now - self.sighted < self.SIGHTING_SEC:
+                return None     # e.g. a diagnostic view between two sightings
+            self.judge.seen = []
+            self._back_off(now, "the display isn't in the picture" if pose is None or not pose.text.strip("_")
+                           else f"only {pose.text} is readable (glare or blur?)")
+            return None
+        here = result.get("H") if result.get("aligned_ok") else None
+        if here is not None and pose_distance(pose.H, here, self.layout) <= self.RIGHT_PLACE_PX:
+            # Everyday alignment had it right, so a new position can't help.
+            self.judge.seen = []
+            self._back_off(now, "the display is in its place, but its digits can't be read",
+                           self.RIGHT_PLACE_PAUSE)
             return pose
-        if self.state == "checking" and self.judge.seen:
-            return None         # e.g. a diagnostic view between two sightings
+        verdict = self.judge.add(pose, result.get("ts") or time.time(), gate)
+        if verdict is not None:
+            self._adopt(result["raw_frame"], pose, now)
+        elif self.judge.seen:
+            self.sighted = now
+            self.next_try = 0.0
+            self._set("checking", f"{len(self.judge.seen)} photos agree")
+        else:
+            self._back_off(now, f"the display shows {pose.litres / 1000:.3f} m³, which can't follow "
+                                f"the held {gate.last_l / 1000:.3f} m³")
+        return pose
+
+    def _back_off(self, now, why, pause=None):
+        """Nothing gained from this search: when is the next one, and has it
+        been long enough to tell somebody?"""
         waited = now - self.started
         # A search costs up to 5 s of CPU: every cycle at first (somebody is
         # probably still holding the camera), then less and less often.
-        self.next_try = now + (0.0 if waited < 180 else 60.0 if waited < 3600 else
-                               300.0 if waited < 6 * 3600 else 900.0)
-        if waited >= self.REPORT_SEC:
-            self._set("lost", "the display isn't in the picture" if pose is None or not pose.text.strip("_")
-                      else f"only {pose.text} is readable (glare or blur?)")
-        return None
+        self.next_try = now + (pause if pause is not None else 0.0 if waited < 180 else
+                               60.0 if waited < 3600 else 300.0 if waited < 6 * 3600 else 900.0)
+        if self.unread_since is None:
+            self._set("tracking")       # readings go on; there is nothing to report
+        elif now - self.unread_since >= self.REPORT_SEC:
+            self._set("lost", why)
+        else:
+            if pause is not None:       # be back in time to report
+                self.next_try = min(self.next_try, self.unread_since + self.REPORT_SEC)
+            self._set("searching", why)
 
     def _adopt(self, frame, pose, now):
-        moved = pose_distance(pose.H, self.aligner.pose if self.aligner.pose is not None else np.eye(3),
-                              self.layout)
+        before = self.place if self.place is not None else \
+            self.aligner.pose if self.aligner.pose is not None else np.eye(3)
+        moved = pose_distance(pose.H, before, self.layout)
         if not self.aligner.track(frame, pose.H, self.locator.window):
             self.log.warning("Found the display, but nothing fixed around it to follow; searching on")
             self.judge.seen = []
@@ -255,13 +346,13 @@ class Relocator:
             self.save(frame, pose)
         except OSError as e:
             self.log.warning("New camera position not saved: %s", e)
-        self.log.warning("New camera position adopted: %s, moved %.0f px, found after %.0f s",
-                         pose.text, moved, now - self.started)
         detail = f"moved {moved:.0f} px, found after {now - self.started:.0f} s"
+        self.log.warning("New camera position adopted: %s, %s", pose.text, detail)
+        # The same place seen anew (other light, say) is no news.
+        self.news = detail if moved > PoseJudge.SAME_PLACE_PX else self.news
         self.shifts, self.shift_base = [], None
-        self._calm()
-        if self.on_change is not None:
-            self.on_change("moved", detail)
+        self._start_over()
+        self.state = "tracking"         # told once a reading confirms it
 
     def _note_shift(self):
         """Log a small bump the everyday alignment absorbs."""

@@ -47,6 +47,8 @@ _NO_PHOTO = {
     "jpeg": None,
     "brightness": None,
     "raw_frame": None,
+    "H": None,
+    "doubtful": False,
 }
 
 
@@ -56,11 +58,13 @@ def _state_cells(state):
     return list(i) + list(f) if i and f else []
 
 
-def _apply_layout(cfg, layout, state, aligned_img, log):
+def _apply_layout(cfg, layout, state, aligned_img, log, moved=False):
     """Run the geometric reader on an aligned frame and merge it into `state`.
 
     Shadow mode only adds "geo" (and the flow line, which the classic reader
-    can't read reliably); geometric mode also replaces the total's digits.
+    can't read reliably); geometric mode also replaces the total's digits. So
+    does shadow mode once the camera `moved`: the geometric reader proved the
+    new position, the classic one was only ever tuned to the old one.
     Returns True when the state's digits now come from the geometric reader.
     """
     if layout is None or cfg.digital_reader == "classic" or not state["aligned_ok"]:
@@ -79,7 +83,10 @@ def _apply_layout(cfg, layout, state, aligned_img, log):
         state["flow_digits_list"] = chars
         state["raw_flow"] = "".join(chars[:-3]) + "." + "".join(chars[-3:])
     if cfg.digital_reader != "geometric":
-        return False
+        if not moved:
+            return False
+        state["classic"] = "".join(c or "_" for c in _state_cells(state))
+        state["doubtful"] = state["classic"] != state["geo"]["total"]
     state["total_int_digits_list"] = [c.char for c in read["total_int"]]
     state["total_frac_digits_list"] = [c.char for c in read["total_frac"]]
     state["raw_total_int"] = "".join(state["total_int_digits_list"])
@@ -106,6 +113,7 @@ def read_digital_frame(cfg, ocr, aligner, frame, log, tag="a1", layout=None):
             # frame reads the wrong pixels, so don't try.
             state["reason"] = "align_failed"
             return state
+        state["H"] = getattr(aligner, "last_H", None)
     else:
         aligned_img, aligned_ok = frame, False
 
@@ -217,7 +225,8 @@ def read_digital_frame(cfg, ocr, aligner, frame, log, tag="a1", layout=None):
         "total_frac_digits_list": list(per_digit_lists["total_frac"] or []),
         "flow_digits_list": list(per_digit_lists["flow"] or []),
     })
-    if _apply_layout(cfg, layout, state, aligned_img, log):
+    if _apply_layout(cfg, layout, state, aligned_img, log,
+                     moved=getattr(aligner, "pose", None) is not None):
         raw_total = state["raw_total"]
     if layout is not None and state["raw_flow"] is not None:
         raw_flow, flow_active = state["raw_flow"], True
@@ -305,7 +314,7 @@ def run_digital_cycle(cfg, ocr, aligner, session, prev_total, log,
         geo, cells = state.get("geo"), _state_cells(state)
         if geo is None or cfg.digital_reader != "shadow" or state["reason"] == "wrong_view":
             return
-        classic = "".join(c or "_" for c in cells)
+        classic = state.get("classic") or "".join(c or "_" for c in cells)
         if stats is not None:
             stats.margin(state["geo_cells"])
         pairs = list(zip(classic, geo["total"]))
@@ -550,7 +559,8 @@ def handle_digital_result(cfg, mqttc, gate, stale, result, log, now=None, corpus
     dec = None
     prev_l = gate.last_l
     if litres is not None and reason in ("ok", "implausible"):
-        dec = gate.evaluate(litres, ts, resolved=bool(result.get("resolved")))
+        dec = gate.evaluate(litres, ts, resolved=bool(result.get("resolved")),
+                            doubtful=bool(result.get("doubtful")))
     if dec is not None and dec.accepted:
         value_l = dec.litres
         rate_lpm = gate.rate.lpm
@@ -646,8 +656,11 @@ class DigitalService:
                 if cfg.digital_reader != "classic":
                     mqttc.flow_from_layout = bool(self.layout.glyphs["flow"])
         if cfg.auto_locate and self.layout is not None and aligner is not None:
-            self.relocator = self._make_relocator()
-        self.errors = 0
+            try:
+                self.relocator = self._make_relocator()
+            except Exception:
+                log.exception("Self-alignment off; readings go on without it")
+        self.errors = self.align_errors = 0
         self._clock_offset = wall() - clock()
         self._mode = None
         self._overlay_key = None
@@ -667,8 +680,22 @@ class DigitalService:
         # The message is retained, so a listener needs its time to tell news
         # from a replay after a reconnect.
         at = datetime.fromtimestamp(self.wall(), timezone.utc).isoformat(timespec="seconds")
-        self.mqttc.publish(f"{self.cfg.mqtt_main_topic}/alignment",
-                           json.dumps({"state": state, "detail": detail, "at": at}), retain=True, qos=1)
+        self.mqttc.publish_state(f"{self.cfg.mqtt_main_topic}/alignment",
+                                 json.dumps({"state": state, "detail": detail, "at": at}))
+
+    def _follow_camera(self, result, dec):
+        """Self-alignment must never cost a reading: its errors end here."""
+        try:
+            pose = self.relocator.after_cycle(result, self.gate, dec)
+        except Exception:
+            self.align_errors += 1
+            self.log.exception("Self-alignment failed (%d)", self.align_errors)
+            if self.align_errors >= self.MAX_ERRORS:
+                self.log.error("Self-alignment off until the next start")
+                self.relocator = None
+            return
+        if pose is not None and self.phase is not None and result.get("t_frame") is not None:
+            self.phase.observe(result["t_frame"], numeric=True)
 
     def interval(self):
         """Seconds between cycles right now."""
@@ -708,12 +735,10 @@ class DigitalService:
                                        phase=self.phase, corpus=self.corpus, stats=self.stats,
                                        health=self.health, layout=self.layout, clock=self.clock, wall=self.wall,
                                        sleep=self.sleep)
-            handle_digital_result(self.cfg, self.mqttc, self.gate, self.stale, result, self.log,
-                                  now=self.wall(), corpus=self.corpus)
+            dec = handle_digital_result(self.cfg, self.mqttc, self.gate, self.stale, result, self.log,
+                                        now=self.wall(), corpus=self.corpus)
             if self.relocator is not None:
-                pose = self.relocator.after_cycle(result, self.gate)
-                if pose is not None and self.phase is not None and result.get("t_frame") is not None:
-                    self.phase.observe(result["t_frame"], numeric=True)
+                self._follow_camera(result, dec)
             self.errors = 0
         except Exception:
             self.errors += 1
@@ -730,7 +755,7 @@ class DigitalService:
         # A reading that waits for confirmation is worth the fast interval,
         # also during quiet hours. After an overrun leave a short pause: two
         # cycles back to back would photograph the same display twice.
-        if self.gate.pending or (self.relocator is not None and self.relocator.active):
+        if self.gate.pending or (self.relocator is not None and self.relocator.eager):
             interval = min(interval, self.cfg.interval_sec)
         now = self.clock()
         next_start = max(started + interval, now + min(10.0, interval / 2.0))

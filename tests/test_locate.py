@@ -14,16 +14,17 @@ import pytest
 import watermeter as W
 import wtm.digital
 from tests.meter_scene import ANCHORS, LAYOUT, Scene
-from wtm.gate import ReadingGate
+from wtm.gate import GateDecision, ReadingGate
 from wtm.glyphs import CellRead
 from wtm.locate import Locator, Pose, plausible, pose_distance
-from wtm.relocate import PoseJudge
+from wtm.relocate import PoseJudge, Relocator
 
 LOG = logging.getLogger("t")
 MOVES = {
     "shift": dict(dx=45, dy=25),
     "turn": dict(rot=14, dx=-20, dy=20),
     "closer": dict(scale=1.18, rot=-6, dy=30),
+    "out of its old window": dict(dy=195, rot=5),
     "further, tilted": dict(scale=.8, rot=8, dx=30, dy=40, tilt=(3e-4, 2e-4)),
 }
 
@@ -156,6 +157,9 @@ def world(tmp_path, monkeypatch):
         def publish(self, topic, payload, retain=False, qos=0):
             self.msgs.append((now["mono"], topic, payload))
 
+        def publish_state(self, topic, payload, retain=True, qos=1):
+            self.publish(topic, payload)
+
         def set_available(self, v):
             self.available = bool(v)
 
@@ -229,9 +233,18 @@ def test_two_moves_and_back(world):
     world.check_truth()
 
 
+def _searches_find_nothing(world):
+    """A failed search costs seconds; what the real one makes of a covered
+    display is test_never_claims_a_display_it_cannot_read."""
+    n = []
+    world.svc.relocator.locator.find = lambda *a, **k: n.append(1)
+    return n
+
+
 def test_covered_display_is_reported_and_resumes_by_itself(world):
     world.run(2)
     world.scene.cover = (230, 90, 450, 240)
+    _searches_find_nothing(world)
     world.run(17)
     assert world.alignment()[-1] == "lost" and not world.mqtt.available
     world.scene.cover = None
@@ -242,6 +255,7 @@ def test_covered_display_is_reported_and_resumes_by_itself(world):
 def test_alignment_message_says_when_and_a_restart_replaces_an_old_one(world):
     world.run(2)
     world.scene.cover = (230, 90, 450, 240)
+    _searches_find_nothing(world)
     world.run(8)
     assert world.alignment()[-1] == "searching"         # retained on the broker
     world.scene.cover = None
@@ -278,3 +292,173 @@ def test_meter_swap_is_not_adopted(world):
     world.run(20)
     assert "moved" not in world.alignment() and world.svc.gate.last_l == 69954
     assert "searching" in world.alignment()
+
+
+# --- what the review before the first release found ------------------------
+
+def test_one_sighting_then_nothing_ends_in_one_report(world):
+    world.run(2)
+    world.scene.move(**MOVES["turn"])
+    assert world.run(8, until=lambda: "checking" in world.alignment())
+    world.scene.cover = (200, 60, 520, 280)
+    searches = _searches_find_nothing(world)
+    world.run(17)
+    assert world.alignment().count("lost") == 1 and world.alignment()[-1] == "lost"
+    searches.clear()
+    world.run(30)
+    assert len(searches) <= 32 and world.alignment()[-1] == "lost"   # no longer every cycle
+    world.scene.cover = None                                    # and it still finds it
+    del world.svc.relocator.locator.find
+    assert world.run(6, until=lambda: "moved" in world.alignment())
+    assert world.alignment()[-2:] == ["tracking", "moved"]
+    world.check_truth()
+
+
+def test_after_a_move_the_reader_that_proved_the_place_decides(world, monkeypatch):
+    # The classic reader misreads one digit on every photo of the new place:
+    # 1000 L less, long enough for a rebaseline.
+    def classic(*a, crops_prefix, **k):
+        cells = list("000068") if crops_prefix.startswith("total_int") else list("954")
+        return "".join(cells), cells
+    world.run(2)
+    world.cfg.digital_reader = "shadow"
+    monkeypatch.setattr(wtm.digital, "read_region_individual_digits", classic)
+    world.scene.move(**MOVES["turn"])
+    assert world.run(12, until=lambda: "moved" in world.alignment())
+    world.run(20)
+    world.scene.run_water(world.now["mono"], 6.0)
+    world.run(30)
+    world.check_truth()
+    assert world.mqtt.available and world.alignment().count("moved") == 1
+    assert world.totals()[-1][1] > 69954 + 150
+
+
+def test_doubtful_readings_never_lower_the_total():
+    gate = ReadingGate(last_l=69954, last_ts=0.0)
+    for i in range(1, 100):
+        assert gate.evaluate(69354, 30.0 * i, doubtful=True).kind == "doubtful"
+    assert gate.last_l == 69954 and not gate.pending
+    assert gate.evaluate(69960, 3000.0, doubtful=True).accepted
+
+
+def _relocator(tmp_path, find, H=np.eye(3)):
+    """A Relocator with a scripted search and simulated time."""
+    class Aligner:
+        pose = last_H = None
+
+        def track(self, frame, H, window):
+            self.pose = H
+            return True
+
+    class Loc:
+        window, center = (0, 0, 1, 1), np.array([300.0, 150.0, 1.0])
+        calls = 0
+
+        def find(self, *a, **k):
+            self.calls += 1
+            return find()
+    golden = tmp_path / "golden.jpg"
+    cv2.imwrite(str(golden), np.zeros((8, 8, 3), np.uint8))
+    now, told = [0.0], []
+    r = Relocator(Loc(), Aligner(), LAYOUT, str(tmp_path / "poses"), str(golden), LOG,
+                  clock=lambda: now[0], on_change=lambda s, d: told.append((s, d)))
+    r.now, r.heard = now, told
+
+    def cycle(reason, dt=20.0, decision=None, H=H, geo=None):
+        now[0] += dt
+        return r.after_cycle({"reason": reason, "raw_frame": np.zeros((480, 640, 3), np.uint8),
+                              "ts": now[0], "aligned_ok": reason != "align_failed", "H": H,
+                              "geo": None if geo is None else {"total": geo}},
+                             ReadingGate(last_l=69954, last_ts=now[0] - 20), decision)
+    r.cycle = cycle
+    return r
+
+
+def test_the_right_place_is_not_adopted_again_and_again(tmp_path):
+    # The boxes are right, but a digit stays unreadable (a speck, a reflection).
+    r = _relocator(tmp_path, lambda: _pose(69954))
+    for _ in range(3 * 180):
+        r.cycle("parse_failed")
+    assert [s for s, _ in r.heard] == ["searching", "lost"] and "in its place" in r.heard[-1][1]
+    assert r.locator.calls <= 5 and r.known()[0].tolist() == np.eye(3).tolist()
+    assert not (tmp_path / "poses").exists() and not r.eager
+    r.cycle("ok")
+    assert r.heard[-1][0] == "tracking"
+
+
+def test_total_the_gate_refuses_is_no_proof_of_the_place(tmp_path):
+    r = _relocator(tmp_path, lambda: None)
+    for _ in range(50):
+        r.cycle("ok", decision=GateDecision(False, "unresolved", None))
+    assert [s for s, _ in r.heard] == ["searching", "lost"]
+
+
+def test_a_display_that_cannot_follow_the_held_total_is_reported(tmp_path):
+    r = _relocator(tmp_path, lambda: _pose(1200))
+    for _ in range(100):
+        r.cycle("align_failed")
+    assert [s for s, _ in r.heard] == ["searching", "lost"]
+    assert "1.200" in r.heard[-1][1] and r.locator.calls < 50
+
+
+def test_moved_is_said_after_a_reading_and_not_for_the_same_place(tmp_path):
+    H = np.array([[1, 0, 30.0], [0, 1, 0], [0, 0, 1]])
+    r = _relocator(tmp_path, lambda: _pose(69954, H))
+    r.cycle("ok")
+    for _ in range(6):
+        r.cycle("align_failed")
+    assert r.aligner.pose is not None and "moved" not in [s for s, _ in r.heard]
+    r.cycle("ok", H=H)
+    assert [s for s, _ in r.heard][-2:] == ["tracking", "moved"] and "moved 30 px" in r.heard[-1][1]
+    for _ in range(6):                      # other light: the same place, seen anew
+        r.cycle("align_failed")
+    r.cycle("ok", H=H)
+    assert [s for s, _ in r.heard].count("moved") == 1
+    assert len(list((tmp_path / "poses").glob("*.json"))) == 1
+
+
+def test_boxes_off_the_digits_are_corrected_though_nine_digits_are_read(tmp_path):
+    H = np.array([[1, 0, 10.0], [0, 1, 0], [0, 0, 1]])
+    r = _relocator(tmp_path, lambda: _pose(69954, H))
+    for _ in range(10):
+        r.cycle("ok", geo="000069954")
+    assert r.locator.calls == 0
+    for _ in range(25):
+        r.cycle("ok", geo="00_______")
+    assert r.aligner.pose is not None
+    r.cycle("ok", H=H, geo="000069954")
+    assert "lost" not in [s for s, _ in r.heard] and r.heard[-1][0] == "moved"
+
+
+def test_held_total_a_few_litres_too_high_does_not_block_a_place():
+    assert _judge((400, _pose(69950)), (420, _pose(69950)), (440, _pose(69950)),
+                  (461, _pose(69950))) == [False, False, False, True]
+    assert not any(_judge(*((400 + 20 * i, _pose(69800)) for i in range(200))))
+
+
+def test_trouble_in_self_alignment_costs_no_reading(world):
+    (world.dir / "poses").mkdir()
+    for i, bad in enumerate(("null", '{"golden": 1}', "[", '{"golden": "%s", "H": {}, "frame": "x"}')):
+        name = world.dir / "poses" / f"pose-{i}.json"
+        name.write_text(bad % world.svc.relocator.golden_id if "%s" in bad else bad)
+    world.start()
+    world.svc.relocator.known()
+    world.svc.relocator.after_cycle = lambda *a: 1 / 0
+    world.run(10)
+    assert len(world.totals()) > 20 and world.svc.relocator is None and world.svc.errors == 0
+
+
+def test_alignment_message_waits_for_the_broker():
+    sent = []
+
+    class Client:
+        def publish(self, t, p, retain=False, qos=0):
+            sent.append((t, p, retain))
+    m = W.MqttClient.__new__(W.MqttClient)
+    m.client, m.connected, m._latest = Client(), False, {}
+    m.publish_state("x/alignment", "tracking")
+    assert sent == []
+    m.connected = True
+    m.resend()
+    m.publish_state("x/alignment", "tracking")
+    assert sent == [("x/alignment", "tracking", True)]

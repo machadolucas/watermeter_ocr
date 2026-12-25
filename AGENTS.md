@@ -197,6 +197,9 @@ Tests patch a function where it is used, not on the facade: `patch.object(wtm.di
 - The per-digit path writes no image files (`needs_image_files`); only Vision reads frames by path.
 - Release gate 3 (`release.sh`): if the old build was reading the meter, the new one must accept a reading within 5 min, or everything, plist included, rolls back. The build's git version is logged at start. A rollback also restores the config the old build ran with, but only if that build rejects the current one. The running service logs unknown settings and ignores them; `--check-config` and the installer stay strict.
 - `CameraHealth.is_repeat`: byte-identical photos count as no photo. A frozen picture would otherwise look like a healthy meter with no water use.
+- After a camera move (`aligner.pose` is set) the geometric reader supplies the total, whatever `digital.reader` says. `state["doubtful"]` marks a photo the classic reader read differently; `ReadingGate.evaluate(doubtful=True)` never lowers the total on it. Without this a reflection at the new place made the classic reader rebaseline 1000 L too low.
+- `findTransformECC`'s mask is in photo coordinates. `Locator._seen_window` warps the display window with the candidate; a fixed one loses every display that left its old place.
+- `Relocator` errors never cost a reading (`DigitalService._follow_camera`), and finding the place where the everyday alignment already has it is not a new position.
 
 ### LCD view rotation and `ViewPhase`
 

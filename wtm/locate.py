@@ -189,14 +189,25 @@ class Locator:
 
     # -- 2./3. refinement ---------------------------------------------------
 
+    def _seen_window(self, H, shape):
+        """Where the display is in the photo if H is right. findTransformECC's
+        mask is about the photo, not the reference: with a fixed one, a display
+        that moved out of its old window could never be found."""
+        m = cv2.warpPerspective(self.mask, H, (shape[1], shape[0]))
+        return cv2.dilate(m, np.ones((9, 9), np.uint8))
+
     def _ecc(self, fine, soft, H):
         cc, M = -1.0, H / H[2, 2]
+        window = self._seen_window(M, fine.shape)
+        if cv2.countNonZero(window) < 2000:
+            return -1.0, None
         try:
             _, A = cv2.findTransformECC(self.ref_soft, soft, M[:2].astype(np.float32),
-                                        cv2.MOTION_AFFINE, (3, 40, 1e-4), self.mask, 9)
+                                        cv2.MOTION_AFFINE, (3, 40, 1e-4), window, 9)
             M = np.vstack([A, [0, 0, 1]])
             cc, M = cv2.findTransformECC(self.ref_fine, fine, M.astype(np.float32),
-                                         cv2.MOTION_HOMOGRAPHY, (3, 50, 1e-5), self.mask, 5)
+                                         cv2.MOTION_HOMOGRAPHY, (3, 50, 1e-5),
+                                         self._seen_window(M, fine.shape), 5)
         except cv2.error:
             return -1.0, None
         return float(cc), M.astype(np.float64)

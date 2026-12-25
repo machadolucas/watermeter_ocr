@@ -114,7 +114,7 @@ class RateEstimator:
 @dataclass
 class GateDecision:
     accepted: bool
-    kind: str            # baseline|ok|hold|confirmed|burst|resolved|rebaseline|candidate|backward|too_fast|unresolved
+    kind: str            # baseline|ok|hold|confirmed|burst|resolved|rebaseline|candidate|backward|too_fast|unresolved|doubtful
     litres: Optional[int]  # value to publish when accepted
     detail: str = ""
 
@@ -152,6 +152,10 @@ class ReadingGate:
     `resolve()` completes a reading with one or two unreadable cells when only
     one total fits; such a reading is accepted as "resolved" but is never
     evidence for a candidate, burst or rebaseline.
+
+    A reading the two digit readers don't agree on (`doubtful`, only after a
+    camera move) may continue the total but never lower it: a reflection can
+    make one reader misread the same digit on every photo.
     """
 
     # (correction larger than, readings, span in seconds)
@@ -365,10 +369,13 @@ class ReadingGate:
                 and all(not c or c == x for c, x in zip(cells, f"{v:0{len(cells)}d}"))]
         return fits[0] if len(fits) == 1 else None
 
-    def evaluate(self, litres, ts, resolved=False):
+    def evaluate(self, litres, ts, resolved=False, doubtful=False):
         if resolved:
             return self._evaluate_resolved(litres, ts)
         dec = self._decide(litres, ts)
+        if doubtful and dec.kind in ("backward", "rebaseline"):
+            return GateDecision(False, "doubtful", None, f"{litres - self.last_l:+d} L, but the two "
+                                                         "digit readers don't agree")
         if dec.accepted:
             prev_l, prev_ts = self.last_l, self.last_ts
             if dec.kind == "rebaseline":

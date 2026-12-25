@@ -92,6 +92,9 @@ class _Mqtt:
     def ensure_connection(self):
         pass
 
+    def publish_state(self, t, p, retain=True, qos=1):
+        self.msgs.append((t, p))
+
 
 @pytest.fixture
 def svc(tmp_path, monkeypatch):
