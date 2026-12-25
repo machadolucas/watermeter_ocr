@@ -26,12 +26,10 @@ MIGRATE = json.dumps({"migrate_discovery": True})
 class HaDevice:
     """Builds the device payload and runs the hand-over."""
 
-    def __init__(self, cfg, mqttc, log, version, marker_path, features, meter_since=None,
-                 timer=threading.Timer):
+    def __init__(self, cfg, mqttc, log, version, marker_path, features, timer=threading.Timer):
         self.cfg, self.mqttc, self.log, self.version = cfg, mqttc, log, version
         self.marker_path = marker_path
         self.features = set(features)       # flow, margin, alignment, overlay
-        self.meter_since = meter_since      # set only by "New meter installed"
         self._timer = timer
         self._handed_over = False       # in this process
         self.base = cfg.mqtt_main_topic
@@ -57,10 +55,10 @@ class HaDevice:
             # Net register: the meter is bidirectional and corrections can lower it.
             "state_class": "total", "device_class": "water", "suggested_display_precision": 3,
             **measured}
-        if self.meter_since:
+        if self.mqttc.meter_since:
             # HA adds the whole reading as new use whenever last_reset changes, the
             # first time it appears included. So it is only ever sent after a meter swap.
-            total["last_reset_value_template"] = f"{{{{ '{self.meter_since}' }}}}"
+            total["last_reset_value_template"] = f"{{{{ '{self.mqttc.meter_since}' }}}}"
         parts = {
             "water_total": total,
             "water_rate_lpm": {
@@ -210,12 +208,13 @@ class HaDevice:
         changes nothing.
         """
         send = self.mqttc.publish
-        body = json.dumps(self.payload(), ensure_ascii=False)
+        def body():         # built when it is sent: a swap may have come in between
+            return json.dumps(self.payload(), ensure_ascii=False)
         if self._handed_over:
-            send(self.topic, body, retain=True, qos=1)
+            send(self.topic, body(), retain=True, qos=1)
             return
         if self.told() == "device":
-            send(self.topic, body, retain=True, qos=1)      # HA needn't wait for it
+            send(self.topic, body(), retain=True, qos=1)      # HA needn't wait for it
         kept, dropped = self._old_topics()
         self.log.warning("Handing %d entities over to device discovery", len(kept))
         for t in kept:
@@ -224,7 +223,7 @@ class HaDevice:
             send(t, "", retain=True, qos=1)
 
         def second():
-            send(self.topic, body, retain=True, qos=1)
+            send(self.topic, body(), retain=True, qos=1)
             self._later(7.0, third)
 
         def third():

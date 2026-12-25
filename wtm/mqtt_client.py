@@ -37,6 +37,7 @@ class MqttClient:
         # are two topics: diagnostics must stay readable while readings fail.
         self.service_topic = f"{cfg.mqtt_main_topic}/service"
         self.device = None              # HaDevice, set before connect()
+        self.meter_since = None         # set only once another meter was installed
         self.commands = queue.Queue(maxsize=20)     # (name, payload) from HA
         self._latest = {}               # topic -> (payload, retain, qos)
         two_topics = getattr(cfg, "mqtt_discovery", "components") == "device"
@@ -200,6 +201,9 @@ class MqttClient:
             "device": {"identifiers": ["water_cam_mac"], "name": "Water Meter (Mac OCR)"},
             **self._availability(),
         }
+        if self.meter_since:
+            # As in wtm/ha_device.py: only ever after a meter swap.
+            total["last_reset_value_template"] = f"{{{{ '{self.meter_since}' }}}}"
         rate = {
             "name": "Water Rate",
             "state_topic": f"{base}/main/rate",

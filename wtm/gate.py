@@ -63,6 +63,15 @@ def to_litres(total_m3):
     return int(round(float(total_m3) * 1000.0))
 
 
+def is_another_meter(litres, old_l, room_l=0.0):
+    """Does this reading belong to another physical meter than `old_l`?
+
+    Judged by size, because the held total itself may be wrong: a correction by
+    some hundred litres is the same meter, a new one starts far lower. `room_l`
+    is what can have flowed since `old_l`."""
+    return litres < old_l / 2.0 and old_l - litres > 1000 or litres > old_l + max(5000.0, room_l)
+
+
 class RateEstimator:
     """Flow in L/min from accepted readings, over a sliding window.
 
@@ -261,6 +270,8 @@ class ReadingGate:
         return self.rebaseline_count, self.rebaseline_min_span_sec
 
     def _rebaseline_ready(self, run):
+        if is_another_meter(run[-1][0], self.last_l):
+            return False        # a swap: "New meter installed" tells HA in the right order
         count, span = self._rebaseline_need(self.last_l - run[-1][0])
         return len(run) >= count and run[-1][1] - run[0][1] >= span
 
@@ -314,6 +325,10 @@ class ReadingGate:
                 return GateDecision(True, "rebaseline", litres,
                                     f"{d:+d} L confirmed by {len(run)} readings "
                                     f"over {run[-1][1] - run[0][1]:.0f} s")
+            if is_another_meter(litres, self.last_l):
+                return GateDecision(False, "backward", None,
+                                    f"{d:+d} L vs accepted {self.last_l} L: another meter? "
+                                    "Then use \"New meter installed\" or --reset-total")
             count, span = self._rebaseline_need(-d)
             return GateDecision(False, "backward", None,
                                 f"{d:+d} L vs accepted {self.last_l} L "
@@ -385,8 +400,10 @@ class ReadingGate:
             if dec.kind == "rebaseline":
                 self.superseded = (prev_l, ts)
             elif self.superseded is not None and dec.litres >= self.superseded[0] - self.slack_l:
-                # Back at the total a rebaseline had given up wrongly.
-                dec.corrected = dec.kind == "confirmed"
+                # Back at the total a rebaseline had given up wrongly, unless
+                # water can explain the step.
+                dec.corrected = (dec.kind == "confirmed" and ts - self.superseded[1] <= 86400.0
+                                 and dec.litres - prev_l > self._bound(self.max_flow_lpm, ts - prev_ts))
                 self.superseded = None
             if dec.kind == "burst":
                 self.burst_lpm = max(self.burst_min_lpm,

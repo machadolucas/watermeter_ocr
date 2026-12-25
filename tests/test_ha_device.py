@@ -80,7 +80,7 @@ def test_payload_is_complete_and_keeps_known_entities(ha):
 def test_last_reset_is_absent_until_a_meter_swap(ha):
     # Its first appearance would make HA count the whole total as new use.
     assert "last_reset_value_template" not in ha.dev.payload()["components"]["water_total"]
-    ha.dev.meter_since = "2027-01-01T10:00:00+00:00"
+    ha.mqtt.meter_since = "2027-01-01T10:00:00+00:00"
     assert "2027-01-01" in ha.dev.payload()["components"]["water_total"]["last_reset_value_template"]
 
 
@@ -216,8 +216,7 @@ def test_pause_takes_no_photos_and_ends_by_itself(svc):  # noqa: F811
 def _device(svc):  # noqa: F811
     """What HA is told, in order: ("discovery", last_reset) and ("value", total)."""
     said = []
-    svc.mqttc.device = SimpleNamespace(meter_since=svc.meter_since)
-    svc.mqttc.discovery = lambda: said.append(("discovery", svc.mqttc.device.meter_since))
+    svc.mqttc.discovery = lambda: said.append(("discovery", svc.mqttc.meter_since))
     publish = svc.mqttc.publish
 
     def record(t, p, retain=False, qos=0):
@@ -243,6 +242,41 @@ def test_new_meter_forgets_the_total_and_waits_for_two_readings(svc):  # noqa: F
     state = json.load(open(svc.cfg.state_path))
     assert state["total_l"] == 1234 and state["meter_since"]
     assert W.load_state(svc.cfg.state_path, LOG)["meter_since"] == state["meter_since"]
+
+
+@pytest.mark.parametrize("held_wrong_by", [-300, 6, 300])
+def test_correcting_a_wrong_total_is_no_meter_swap(svc, held_wrong_by):  # noqa: F811
+    svc.run(2)
+    said = _device(svc)
+    svc.gate.last_l += held_wrong_by        # an accepted misread
+    svc._command("new_meter", "PRESS")
+    svc.run(3)
+    assert svc.gate.last_l == 69954 and svc.meter_since is None
+    assert "discovery" not in [w for w, _ in said]
+
+
+def test_trouble_while_deciding_asks_again(svc):  # noqa: F811
+    svc.run(2)
+    said = _device(svc)
+    svc._command("new_meter", "PRESS")
+    svc.display = "000000120"
+    svc.run(1)
+    told, svc.mqttc.discovery = svc.mqttc.discovery, lambda: 1 / 0
+    svc.run(1)
+    svc.mqttc.discovery = told
+    svc.run(3)
+    assert [w for w, _ in said][:2] == ["discovery", "value"] and svc.gate.last_l == 120
+
+
+def test_a_swapped_meter_waits_for_the_button(svc):  # noqa: F811
+    svc.run(2)
+    said = _device(svc)
+    svc.display = "000000120"
+    svc.run(3 * 45)                         # longer than any rebaseline takes
+    assert svc.gate.last_l == 69954 and not svc.mqttc.available and _diag(svc)[-1]["status"] == "backward"
+    svc._command("new_meter", "PRESS")
+    svc.run(4)
+    assert svc.gate.last_l == 120 and [w for w, _ in said][:2] == ["discovery", "value"]
 
 
 def test_a_wrong_tap_on_new_meter_changes_nothing(svc):  # noqa: F811
@@ -277,6 +311,16 @@ def test_command_line_reset_decides_the_same_way(svc):  # noqa: F811
     assert state["swap"]["litres"] == 69954 and "meter_since" not in state and not os.path.exists(leak)
     _, state = W.reset_state(svc.cfg, None)
     assert state["swap"]["litres"] == 69954
+    _, state = W.reset_state(svc.cfg, 0.12)                 # a new meter's value
+    assert state["meter_since"] and "swap" not in state
+    _, state = W.reset_state(svc.cfg, 0.13)                 # corrected: still that meter
+    assert state["meter_since"]
+
+
+def test_command_line_correction_is_no_swap(svc):  # noqa: F811
+    svc.run(2)
+    _, state = W.reset_state(svc.cfg, 69.5)
+    assert "meter_since" not in state and "swap" not in state
 
 
 def test_failing_cycles_show_in_the_status(svc):  # noqa: F811

@@ -17,7 +17,7 @@ from .capture import CameraHealth, capture_frame, needs_image_files
 from .config import flow_tracked
 from .corpus import FrameCorpus, ReadingStats
 from .digits import is_valid_digital_view, read_region_individual_digits
-from .gate import ReadingGate, StaleTracker, to_litres, validate_digital_reading
+from .gate import ReadingGate, StaleTracker, is_another_meter, to_litres, validate_digital_reading
 from .glyphs import Layout
 from .ha_device import STATUS
 from .leak import LeakWatch
@@ -656,7 +656,7 @@ class DigitalService:
         self.health = CameraHealth(log, clock)
         folder = os.path.dirname(cfg.state_path) or "."
         self.leak = LeakWatch(os.path.join(folder, "leak.json"), log)
-        self.meter_since = state.get("meter_since")
+        self.meter_since = mqttc.meter_since = state.get("meter_since")
         self.swap = state.get("swap")           # "New meter installed", not decided yet
         self.outcomes = deque(maxlen=180)       # (gave a reading, first photo readable) per cycle
         self.failing = 0
@@ -791,17 +791,21 @@ class DigitalService:
             return True
         if not self.gate.preview(litres, ts).accepted:
             return True
-        old, self.swap = self.swap, None
-        step = litres - old["litres"]
-        if -self.gate.slack_l <= step <= self.gate._bound(self.gate.max_flow_lpm, ts - old["ts"]):
-            self.log.warning("It is still the same meter (%+d L); nothing changes", step)
+        old = self.swap
+        room = self.gate._bound(self.gate.max_flow_lpm, ts - (old["ts"] if old["ts"] is not None else ts))
+        if not is_another_meter(litres, old["litres"], room):
+            self.log.warning("It is still the same meter (%+d L); only the total was corrected",
+                             litres - old["litres"])
+            self.swap = None
             return True
-        self.meter_since = old["at"]
-        save_json(self.cfg.state_path, self._undecided_state())
         self.log.warning("Another meter: %.3f m³, was %.3f m³", litres / 1000.0, old["litres"] / 1000.0)
-        if self.mqttc.device is not None:
-            self.mqttc.device.meter_since = self.meter_since
-            self.mqttc.discovery()
+        self.meter_since = self.mqttc.meter_since = old["at"]
+        self.mqttc.discovery()
+        self.swap = None            # last: an error before this asks again next cycle
+        try:
+            save_json(self.cfg.state_path, self._undecided_state())
+        except OSError as e:
+            self.log.warning("Saving %s failed: %s", self.cfg.state_path, e)
         return False
 
     def _make_relocator(self):

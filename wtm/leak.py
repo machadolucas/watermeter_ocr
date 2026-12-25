@@ -126,12 +126,15 @@ class LeakWatch:
 
     def _is_fast(self, litres, ts):
         r = [x for x in self.readings if x[0] < ts] + [(ts, litres)]
-        while len(r) > 1 and ts - r[1][0] >= BURST_SEC:
+        # At least three, or a camera that fails often would hide the second rise.
+        while len(r) > 3 and ts - r[1][0] >= BURST_SEC:
             r.pop(0)
         self.readings = r
-        span = ts - r[0][0]
-        rises = sum(1 for a, b in zip(r, r[1:]) if b[1] > a[1])
-        return span >= BURST_SEC and rises >= 2 and litres - r[0][1] >= BURST_LPM * span / 60.0
+        # A litre of ordinary use next to a misread is no second rise.
+        fast = [b[1] - a[1] >= BURST_LPM / 2.0 * (b[0] - a[0]) / 60.0 and b[1] > a[1]
+                for a, b in zip(r, r[1:])]
+        return any(ts - t >= BURST_SEC and litres - n >= BURST_LPM * (ts - t) / 60.0
+                   and sum(fast[i:]) >= 2 for i, (t, n) in enumerate(r))
 
     def _take_back(self, litres):
         """A misread was corrected: its litres never ran."""
@@ -142,8 +145,8 @@ class LeakWatch:
             litres -= n
 
     def steps_in(self, seconds, now=None):
-        """How many readings rose. One misread is one step; decisions about
-        water (closing a valve, say) should ask for two."""
+        """How many readings rose. One misread is one step, and a litre or two
+        of background loss can join it: ask for four before closing a valve."""
         now = self.last_ts if now is None else now
         return sum(1 for t, _ in self.ticks if now is not None and now - t < seconds)
 

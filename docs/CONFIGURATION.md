@@ -381,11 +381,13 @@ watermeter.py --config ~/watermeter/config.yaml --locate some-raw-photo.jpg     
 | `toilet` | no pause of 15 minutes for 6 hours |
 | `slow` | no pause of 60 minutes for 24 hours |
 
-They depend on when the total last changed, never on the flow rate, which reads 0 between the litres of a small leak. Missing readings stop the clocks: they are neither a pause nor use. The state survives restarts (`leak.json`). `litres_15min` and `litres_60min` come with `steps_15min` and `steps_60min`, the number of readings that rose: one misread is one step, so ask for two before acting on the litres. The limits are constants in `wtm/leak.py`; check them against your own history with `WATERMETER_HISTORY=file pytest tests/test_leak.py`. What to do about a signal (warn, close a valve) belongs in Home Assistant.
+They depend on when the total last changed, never on the flow rate, which reads 0 between the litres of a small leak. Missing readings stop the clocks: they are neither a pause nor use. The state survives restarts (`leak.json`). `litres_15min` and `litres_60min` come with `steps_15min` and `steps_60min`, the number of readings that rose: one misread is one step, and a litre or two of background loss can join it, so ask for four before closing a valve. The limits are constants in `wtm/leak.py`; check them against your own history with `WATERMETER_HISTORY=file pytest tests/test_leak.py`. What to do about a signal (warn, close a valve) belongs in Home Assistant.
 
 ## Meter-swap procedure
 
 When your water company replaces the physical meter, the ROIs won't match and the running total will reset to 0 on the new meter. Walk through:
+
+**With `mqtt.discovery: device` the total needs only one thing: press "New meter installed" on the device page** (or run `--reset-total` with the service stopped). The first confirmed reading decides. A reading below half of the old total is another meter: Home Assistant gets `last_reset` before the new value, so the Energy dashboard counts from there. Anything closer is the same meter, and only the total is corrected. Without the button the old total is held and the status says `backward`; the service never takes a far lower reading for a correction by itself. If the new meter looks the same and the camera sits the same way, nothing else is needed. Otherwise:
 
 ### 1. Stop the service
 

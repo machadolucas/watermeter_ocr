@@ -348,3 +348,12 @@ def test_return_to_a_total_given_up_wrongly_is_a_correction():
             break
     assert dec.accepted and dec.litres == 70000 and dec.corrected
     assert not g.evaluate(70002, t + 20).corrected  # water again
+
+
+def test_water_that_passes_an_old_misread_is_water():
+    g = ReadingGate(max_flow_lpm=40, confirm_above_lpm=14, last_l=70000, last_ts=0.0)
+    g.superseded = (70060, 0.0)
+    for i in range(1, 12):
+        dec = g.evaluate(70000 + 25 * i // 3, 7200 + 20.0 * i)
+        assert not dec.corrected
+    assert g.last_l > 70060

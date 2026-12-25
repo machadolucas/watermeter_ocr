@@ -20,7 +20,7 @@ import requests
 from .align import Aligner
 from .config import ConfigError, load_config, runtime_config_problems
 from .digital import DigitalService
-from .gate import StaleTracker, to_litres
+from .gate import StaleTracker, is_another_meter, to_litres
 from .glyphs import Layout
 from .ha_device import HaDevice
 from .locate import Locator
@@ -62,14 +62,16 @@ def reset_state(cfg, new_total, log=None):
     old = load_state(cfg.state_path, log or logging.getLogger("watermeter"))
     if old.get("meter_since"):
         new_state["meter_since"] = old["meter_since"]
-    if new_total is None:
-        if old.get("swap"):
-            new_state["swap"] = old["swap"]
-        elif old["total"] is not None:
-            # The first agreeing readings tell whether it is another meter
-            # (DigitalService._meter_decided).
-            new_state["swap"] = {"litres": to_litres(old["total"]), "ts": old["ts"],
-                                 "at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+    swap = old.get("swap")
+    if swap is None and old["total"] is not None:
+        swap = {"litres": to_litres(old["total"]), "ts": old["ts"],
+                "at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+    if swap is not None and new_total is None:
+        # The first agreeing readings tell whether it is another meter
+        # (DigitalService._meter_decided).
+        new_state["swap"] = swap
+    elif swap is not None and is_another_meter(to_litres(new_total), swap["litres"]):
+        new_state["meter_since"] = swap["at"]
     backup_path = replace_state(cfg.state_path, new_state)
     leak = os.path.join(os.path.dirname(cfg.state_path) or ".", "leak.json")
     if os.path.exists(leak):
@@ -341,8 +343,7 @@ def main(argv=None):
         if cfg.meter_type == "digital":
             service = DigitalService(cfg, log, mqttc, session, state, ocr=ocr, aligner=aligner)
             marker = os.path.join(os.path.dirname(cfg.state_path) or ".", "discovery.json")
-            device = HaDevice(cfg, mqttc, log, VERSION, marker, service.features(),
-                              meter_since=service.meter_since)
+            device = HaDevice(cfg, mqttc, log, VERSION, marker, service.features())
             if cfg.mqtt_discovery == "device" or device.told() == "device":
                 mqttc.device = device
             mqttc.connect()     # after the service: it decides which entities exist

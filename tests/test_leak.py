@@ -108,6 +108,21 @@ def test_one_jump_is_no_burst(step):
         assert "burst" not in w.reading(1000 + step, t)
 
 
+def test_a_misread_during_a_shower_is_no_burst():
+    w = LeakWatch()
+    for i in range(60):
+        t = 20 * i
+        assert "burst" not in w.reading(1000 + int(8 * t / 60) + (60 if 300 <= t < 500 else 0), t,
+                                        corrected=t == 500)
+
+
+def test_burst_is_found_although_most_photos_fail():
+    w, fired = LeakWatch(), []
+    for t in range(0, 2000, 125):
+        fired += [k for k, on in w.reading(1000 + int(28 * t / 60), t).items() if on]
+    assert "burst" in fired
+
+
 def test_litres_of_a_corrected_misread_are_taken_back():
     w = LeakWatch()
     for t, litres in ((0, 1000), (20, 1002), (40, 1062)):
