@@ -9,6 +9,10 @@ Only observed time counts. When readings are missing (camera moved, network
 down) the clocks stand still: the gap is neither a pause nor use. The state is
 saved, so a deploy or a reboot doesn't start a 24 h rule again.
 
+A burst is judged on the speed between two readings at least 2 minutes apart,
+over the time that really passed, and only when at least two readings in
+between rose: one misread is a single step, however large.
+
 Limits are from 50 days of this house (2026-11-04 .. 12-24); the highest value
 seen without a leak is in the comment.
 """
@@ -39,6 +43,7 @@ class LeakWatch:
         self.tick_obs = None        # observed time of the last litre
         self.runs = {k: None for k in self.rules}       # observed time the run began
         self.ticks = []             # [(ts, litres added)] for the last hour
+        self.readings = []          # [(ts, litres)] back to one at least BURST_SEC old
         self.active = {k: False for k in (*self.rules, "burst")}
         self.snoozed = {}           # rule -> True until its run ends
         self._saved_at = None
@@ -58,6 +63,10 @@ class LeakWatch:
             self.tick_obs = None if raw["tick_obs"] is None else float(raw["tick_obs"])
             self.runs.update({k: v for k, v in raw["runs"].items() if k in self.rules})
             self.ticks = [(float(t), int(n)) for t, n in raw["ticks"]]
+            self.readings = [(float(t), int(n)) for t, n in raw.get("readings", [])]
+            # So that a restart during a leak doesn't say it ended.
+            self.active.update({k: v is True for k, v in raw.get("active", {}).items()
+                                if k in self.active})
         except (KeyError, TypeError, ValueError) as e:
             if self.log is not None:
                 self.log.warning("%s ignored: %s", self.path, e)
@@ -69,7 +78,8 @@ class LeakWatch:
         try:
             save_json(self.path, {"version": 1, "obs": self.obs, "last_ts": self.last_ts,
                                   "last_l": self.last_l, "tick_obs": self.tick_obs,
-                                  "runs": self.runs, "ticks": self.ticks})
+                                  "runs": self.runs, "ticks": self.ticks,
+                                  "readings": self.readings, "active": self.active})
         except OSError as e:
             if self.log is not None:
                 self.log.warning("Saving %s failed: %s", self.path, e)
@@ -84,6 +94,8 @@ class LeakWatch:
         step = 0 if self.last_l is None or corrected else litres - self.last_l
         if 0 < dt <= MAX_GAP_SEC:
             self.obs += dt
+        if corrected and self.last_l is not None and litres < self.last_l:
+            self._take_back(self.last_l - litres)
         self.last_ts, self.last_l = ts, litres
         for name, (pause, _) in self.rules.items():
             if self.tick_obs is None or self.obs - self.tick_obs >= pause * 60:
@@ -101,14 +113,39 @@ class LeakWatch:
         now_active = {name: self.runs[name] is not None
                       and self.obs - self.runs[name] >= duration * 60
                       for name, (_, duration) in self.rules.items()}
-        fast = self.litres_in(BURST_SEC, ts) >= BURST_LPM * BURST_SEC / 60.0
+        if corrected:
+            self.readings = []
+        fast = self._is_fast(litres, ts)
         # A burst stays on until the water has rested for a minute.
         resting = self.tick_obs is None or self.obs - self.tick_obs >= 60.0
-        now_active["burst"] = burst or fast or (self.active["burst"] and not resting)
+        now_active["burst"] = burst or fast or (self.active["burst"] and not resting and not corrected)
         changed = {k: v for k, v in now_active.items() if v != self.active[k]}
         self.active = now_active
         self.save(ts, every_sec=0.0 if changed else 300.0)
         return changed
+
+    def _is_fast(self, litres, ts):
+        r = [x for x in self.readings if x[0] < ts] + [(ts, litres)]
+        while len(r) > 1 and ts - r[1][0] >= BURST_SEC:
+            r.pop(0)
+        self.readings = r
+        span = ts - r[0][0]
+        rises = sum(1 for a, b in zip(r, r[1:]) if b[1] > a[1])
+        return span >= BURST_SEC and rises >= 2 and litres - r[0][1] >= BURST_LPM * span / 60.0
+
+    def _take_back(self, litres):
+        """A misread was corrected: its litres never ran."""
+        while litres > 0 and self.ticks:
+            t, n = self.ticks.pop()
+            if n > litres:
+                self.ticks.append((t, n - litres))
+            litres -= n
+
+    def steps_in(self, seconds, now=None):
+        """How many readings rose. One misread is one step; decisions about
+        water (closing a valve, say) should ask for two."""
+        now = self.last_ts if now is None else now
+        return sum(1 for t, _ in self.ticks if now is not None and now - t < seconds)
 
     def litres_in(self, seconds, now=None):
         now = self.last_ts if now is None else now
@@ -122,6 +159,7 @@ class LeakWatch:
         """The wall clock jumped; keep the last hour's litres where they were."""
         self.last_ts = None if self.last_ts is None else self.last_ts + delta
         self.ticks = [(t + delta, n) for t, n in self.ticks]
+        self.readings = [(t + delta, n) for t, n in self.readings]
 
     def reset(self):
         """New meter: forget everything."""
@@ -133,7 +171,8 @@ class LeakWatch:
 
     def as_dict(self):
         return {**{k: "ON" if v else "OFF" for k, v in self.active.items()},
-                "litres_15min": self.litres_in(900.0), "litres_60min": self.litres_in(3600.0)}
+                "litres_15min": self.litres_in(900.0), "litres_60min": self.litres_in(3600.0),
+                "steps_15min": self.steps_in(900.0), "steps_60min": self.steps_in(3600.0)}
 
     def as_json(self):
         return json.dumps(self.as_dict())

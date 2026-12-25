@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -100,6 +101,25 @@ def test_hand_over_follows_ha_order_once(ha):
     assert _topics(ha).count(DEVICE) == 1 and not set(_topics(ha)) & set(OLD)
 
 
+def test_leftovers_of_an_older_release_are_cleared_at_the_next_start(ha):
+    ha.dev._remember("device")                              # an earlier process handed over
+    ha.connect()
+    assert _topics(ha).count(DEVICE) == 1                   # known to HA at once
+    assert [(t, p) for t, p, _ in ha.sent if t in OLD] == [(t, MIGRATE) for t in OLD]
+    ha.timers.run(), ha.timers.run()
+    assert {(t, p) for t, p, r in ha.sent if r} >= {(t, "") for t in OLD}
+
+
+def test_broker_gone_in_the_middle_of_the_hand_over(ha):
+    ha.connect(), ha.timers.run()
+    ha.mqtt.connected = False
+    ha.timers.run()
+    assert ha.dev.told() == "components"
+    ha.sent.clear()
+    ha.connect(), ha.timers.run(), ha.timers.run()
+    assert {(t, p) for t, p, r in ha.sent if r} >= {(t, "") for t in OLD} and ha.dev.told() == "device"
+
+
 def test_hand_back(ha):
     ha.connect(), ha.timers.run(), ha.timers.run()
     ha.sent.clear()
@@ -110,6 +130,11 @@ def test_hand_back(ha):
     assert set(OLD) <= set(_topics(ha))
     ha.timers.run()
     assert (DEVICE, "", True) in ha.sent and ha.dev.told() == "components"
+    ha.sent.clear()                                         # HA restarts: it stays that way
+    _message(ha, "homeassistant/status", "online")
+    ha.timers.run(), ha.timers.run(), ha.timers.run()
+    assert set(OLD) <= set(_topics(ha)) and DEVICE not in _topics(ha)
+    assert MIGRATE not in [p for _, p, _ in ha.sent] and ha.dev.told() == "components"
 
 
 def _message(ha, topic, payload, retain=False):
@@ -146,6 +171,9 @@ def test_service_and_freshness_are_separate(ha):
 def test_retained_and_odd_commands_are_ignored(ha):
     _message(ha, "home/watermeter/cmd/new_meter", "PRESS", retain=True)
     _message(ha, "home/watermeter/cmd/read_now", "x" * 500)
+    for odd in ("", "OFF", "press", "garbage"):             # "" live: somebody clears a retained one
+        _message(ha, "home/watermeter/cmd/new_meter", odd)
+    _message(ha, "home/watermeter/cmd/pause", "PRESS")
     assert ha.mqtt.commands.empty()
     _message(ha, "home/watermeter/cmd/read_now", "PRESS")
     assert ha.mqtt.commands.get_nowait() == ("read_now", "PRESS")
@@ -185,19 +213,91 @@ def test_pause_takes_no_photos_and_ends_by_itself(svc):  # noqa: F811
     assert _diag(svc)[-1]["paused"] == "OFF" and _diag(svc)[-1]["status"] == "ok"
 
 
+def _device(svc):  # noqa: F811
+    """What HA is told, in order: ("discovery", last_reset) and ("value", total)."""
+    said = []
+    svc.mqttc.device = SimpleNamespace(meter_since=svc.meter_since)
+    svc.mqttc.discovery = lambda: said.append(("discovery", svc.mqttc.device.meter_since))
+    publish = svc.mqttc.publish
+
+    def record(t, p, retain=False, qos=0):
+        if t.endswith("/main/value"):
+            said.append(("value", p))
+        publish(t, p, retain, qos)
+    svc.mqttc.publish = record
+    return said
+
+
 def test_new_meter_forgets_the_total_and_waits_for_two_readings(svc):  # noqa: F811
     svc.run(2)
-    svc.mqttc.device = None
+    said = _device(svc)
     svc._command("new_meter", "PRESS")
-    assert svc.gate.last_l is None and not svc.mqttc.available
+    assert svc.gate.last_l is None and not svc.mqttc.available and said == []
     svc.display = "000001234"
     svc.run(1)
-    assert svc.gate.last_l is None
-    svc.run(2)
-    assert svc.gate.last_l == 1234 and svc.mqttc.available
+    assert svc.gate.last_l is None and svc.meter_since is None
+    svc.run(1)                              # confirmed: HA hears of the swap first
+    assert [w for w, _ in said] == ["discovery"] and said[0][1] and not svc.mqttc.available
+    svc.run(1)
+    assert said[1] == ("value", "1.234") and svc.gate.last_l == 1234 and svc.mqttc.available
     state = json.load(open(svc.cfg.state_path))
     assert state["total_l"] == 1234 and state["meter_since"]
     assert W.load_state(svc.cfg.state_path, LOG)["meter_since"] == state["meter_since"]
+
+
+def test_a_wrong_tap_on_new_meter_changes_nothing(svc):  # noqa: F811
+    svc.run(2)
+    said = _device(svc)
+    svc._command("new_meter", "PRESS")
+    svc.run(1)
+    svc._command("new_meter", "PRESS")      # and again, before it was decided
+    svc.display = "000069955"
+    svc.run(3)
+    assert svc.gate.last_l == 69955 and svc.mqttc.available
+    assert svc.meter_since is None and "discovery" not in [w for w, _ in said]
+    state = json.load(open(svc.cfg.state_path))
+    assert "meter_since" not in state and "swap" not in state
+
+
+def test_swap_survives_a_restart_before_it_is_decided(svc):  # noqa: F811
+    svc.run(2)
+    svc._command("new_meter", "PRESS")
+    state = W.load_state(svc.cfg.state_path, LOG)
+    assert state["total"] is None and state["swap"]["litres"] == 69954
+    again = W.DigitalService(svc.cfg, LOG, svc.mqttc, None, state, clock=svc.clock, wall=svc.wall,
+                             sleep=svc.sleep)
+    assert again.swap["at"] == svc.swap["at"] and again.gate.last_l is None
+
+
+def test_command_line_reset_decides_the_same_way(svc):  # noqa: F811
+    svc.run(2)
+    leak = os.path.join(os.path.dirname(svc.cfg.state_path), "leak.json")
+    assert os.path.exists(leak)
+    _, state = W.reset_state(svc.cfg, None)
+    assert state["swap"]["litres"] == 69954 and "meter_since" not in state and not os.path.exists(leak)
+    _, state = W.reset_state(svc.cfg, None)
+    assert state["swap"]["litres"] == 69954
+
+
+def test_failing_cycles_show_in_the_status(svc):  # noqa: F811
+    svc.run(3)
+    svc.display = RuntimeError("broken")
+    svc.run(2)
+    assert _diag(svc)[-1]["status"] == "error" and _diag(svc)[-1]["success"] < 100
+
+
+def test_restart_during_a_leak_does_not_say_it_ended(svc):  # noqa: F811
+    svc.run(2)
+    svc.leak.active.update(tap=True, burst=True)
+    svc.leak.save(svc.wall(), every_sec=0)
+    svc.mqttc.msgs.clear()
+    again = W.DigitalService(svc.cfg, LOG, svc.mqttc, None, W.load_state(svc.cfg.state_path, LOG),
+                             clock=svc.clock, wall=svc.wall, sleep=svc.sleep)
+    svc.display = "__40106__"
+    for _ in range(3):
+        svc.advance(again.step())
+    leak = [json.loads(p) for t, p in svc.mqttc.msgs if t.endswith("/leak")]
+    assert leak and all(m["tap"] == "ON" and m["burst"] == "ON" for m in leak)
 
 
 def test_sampling_follows_use(svc):  # noqa: F811

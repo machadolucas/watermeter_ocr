@@ -96,6 +96,10 @@ def load_state(path, log, now=None):
     out["meter_type"] = raw.get("meter_type")
     if isinstance(raw.get("meter_since"), str):
         out["meter_since"] = raw["meter_since"]
+    swap = raw.get("swap")
+    if isinstance(swap, dict) and _num(swap.get("litres")) and isinstance(swap.get("at"), str):
+        out["swap"] = {"litres": int(swap["litres"]), "at": swap["at"],
+                       "ts": swap["ts"] if _num(swap.get("ts")) else now}
     dh = raw.get("dial_histories")
     out["dial_histories"] = dh if isinstance(dh, dict) else {}
     return out

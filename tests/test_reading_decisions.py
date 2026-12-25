@@ -332,3 +332,19 @@ def test_replay_scores_a_corpus(tmp_path):
                           "--config", str(cfg)], capture_output=True, text=True)
     assert "right=1" in out.stdout and "WRONG=1" in out.stdout, out.stdout + out.stderr
     assert out.returncode == 1          # a wrong digit fails the run
+
+
+def test_return_to_a_total_given_up_wrongly_is_a_correction():
+    g = ReadingGate(max_flow_lpm=40, confirm_above_lpm=14, last_l=70000, last_ts=0.0)
+    t = 0.0
+    while g.last_l == 70000 and t < 2000:           # reads 60 L low for a while
+        t += 20
+        dec = g.evaluate(69940, t)
+    assert dec.kind == "rebaseline" and dec.corrected
+    for _ in range(3):
+        t += 20
+        dec = g.evaluate(70000, t)
+        if dec.accepted:
+            break
+    assert dec.accepted and dec.litres == 70000 and dec.corrected
+    assert not g.evaluate(70002, t + 20).corrected  # water again

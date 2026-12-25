@@ -117,6 +117,7 @@ class GateDecision:
     kind: str            # baseline|ok|hold|confirmed|burst|resolved|rebaseline|candidate|backward|too_fast|unresolved|doubtful
     litres: Optional[int]  # value to publish when accepted
     detail: str = ""
+    corrected: bool = False     # the step puts a wrong total right; it isn't water
 
 
 class ReadingGate:
@@ -380,9 +381,12 @@ class ReadingGate:
                                                          "digit readers don't agree")
         if dec.accepted:
             prev_l, prev_ts = self.last_l, self.last_ts
+            dec.corrected = dec.kind in ("baseline", "rebaseline")
             if dec.kind == "rebaseline":
                 self.superseded = (prev_l, ts)
-            elif self.superseded is not None and dec.litres >= self.superseded[0]:
+            elif self.superseded is not None and dec.litres >= self.superseded[0] - self.slack_l:
+                # Back at the total a rebaseline had given up wrongly.
+                dec.corrected = dec.kind == "confirmed"
                 self.superseded = None
             if dec.kind == "burst":
                 self.burst_lpm = max(self.burst_min_lpm,

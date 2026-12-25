@@ -84,7 +84,7 @@ The service exits 78 (EX_CONFIG) before logging, MQTT or any network access when
 | `mqtt.ha_discovery_prefix` | `homeassistant` | Prefix for Home Assistant MQTT Discovery configs. |
 | `mqtt.availability_topic` | `{mqtt.topic}/status` | Availability topic (LWT `offline`, retained, QoS 1). |
 | `mqtt.stale_after_sec` | `600` | Publish `offline` once no reading has been accepted for this long; `0` disables. |
-| `mqtt.discovery` | `components` | `components`: one retained discovery topic per entity. `device`: one message for the whole device, with diagnostics, leak signals and controls. Switching hands the entities over with Home Assistant's own migration message, so entity ids and history stay; switching back works the same way. |
+| `mqtt.discovery` | `components` | `components`: one retained discovery topic per entity. `device`: one message for the whole device, with diagnostics, leak signals and controls. Switching hands the entities over with Home Assistant's own migration message, so entity ids and history stay; switching back works the same way. Before installing a release from before this setting, switch back to `components` and wait 15 s, or Home Assistant keeps the entities of the device message and shows them unavailable until it restarts. |
 | `paths.log_max_bytes` | `10000000` | Rotate the log at this size. |
 | `paths.log_backup_count` | `5` | Rotated log files kept. |
 | `paths.pose_dir` | `~/watermeter/poses` | *(digital)* The last five camera positions found by self-alignment. |
@@ -376,12 +376,12 @@ watermeter.py --config ~/watermeter/config.yaml --locate some-raw-photo.jpg     
 
 | Signal | On when | 
 |---|---|
-| `burst` | 20 L/min or more over 2 minutes, or the gate follows a burst |
+| `burst` | 20 L/min or more over at least 2 minutes, with at least two rising readings, or the gate follows a burst |
 | `tap` | no pause of 3 minutes for 45 minutes |
 | `toilet` | no pause of 15 minutes for 6 hours |
 | `slow` | no pause of 60 minutes for 24 hours |
 
-They depend on when the total last changed, never on the flow rate, which reads 0 between the litres of a small leak. Missing readings stop the clocks: they are neither a pause nor use. The state survives restarts (`leak.json`). The limits are constants in `wtm/leak.py`; check them against your own history with `WATERMETER_HISTORY=file pytest tests/test_leak.py`. What to do about a signal (warn, close a valve) belongs in Home Assistant.
+They depend on when the total last changed, never on the flow rate, which reads 0 between the litres of a small leak. Missing readings stop the clocks: they are neither a pause nor use. The state survives restarts (`leak.json`). `litres_15min` and `litres_60min` come with `steps_15min` and `steps_60min`, the number of readings that rose: one misread is one step, so ask for two before acting on the litres. The limits are constants in `wtm/leak.py`; check them against your own history with `WATERMETER_HISTORY=file pytest tests/test_leak.py`. What to do about a signal (warn, close a valve) belongs in Home Assistant.
 
 ## Meter-swap procedure
 

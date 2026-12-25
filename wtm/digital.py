@@ -657,6 +657,7 @@ class DigitalService:
         folder = os.path.dirname(cfg.state_path) or "."
         self.leak = LeakWatch(os.path.join(folder, "leak.json"), log)
         self.meter_since = state.get("meter_since")
+        self.swap = state.get("swap")           # "New meter installed", not decided yet
         self.outcomes = deque(maxlen=180)       # (gave a reading, first photo readable) per cycle
         self.failing = 0
         self.paused_until = None
@@ -763,19 +764,45 @@ class DigitalService:
         return False
 
     def _new_meter(self):
-        """Forget the total; the next readings that agree become the baseline."""
+        """Forget the total; the next readings that agree become the baseline.
+        Whether it really is another meter is decided then: a wrong tap must
+        not put the whole reading into HA's statistics as new use."""
+        if self.swap is None and self.gate.last_l is not None:
+            self.swap = {"litres": self.gate.last_l, "ts": self.gate.last_ts,
+                         "at": datetime.fromtimestamp(self.wall(), timezone.utc).isoformat(timespec="seconds")}
         self.gate = ReadingGate.from_config(self.cfg)
         self.stale.last_fresh_ts = None
         self.mqttc.set_available(False)
         self.leak.reset()
-        self.meter_since = datetime.fromtimestamp(self.wall(), timezone.utc).isoformat(timespec="seconds")
-        replace_state(self.cfg.state_path, {
-            "total": None, "ts": None, "meter_type": self.cfg.meter_type, "dial_histories": {},
-            "meter_since": self.meter_since})
+        replace_state(self.cfg.state_path, self._undecided_state())
         self.log.warning("New meter: the old total is forgotten (state.json.bak.* keeps it)")
+
+    def _undecided_state(self):
+        return {"total": None, "ts": None, "meter_type": self.cfg.meter_type, "dial_histories": {},
+                **({"meter_since": self.meter_since} if self.meter_since else {}),
+                **({"swap": self.swap} if self.swap else {})}
+
+    def _meter_decided(self, result):
+        """After "New meter installed": the first confirmed reading tells whether
+        the meter is another one. Returns False when that reading must wait one
+        cycle, because HA has to know `last_reset` before it sees the value."""
+        litres, ts = result.get("litres"), result.get("ts")
+        if self.swap is None or litres is None or result.get("reason") not in ("ok", "implausible"):
+            return True
+        if not self.gate.preview(litres, ts).accepted:
+            return True
+        old, self.swap = self.swap, None
+        step = litres - old["litres"]
+        if -self.gate.slack_l <= step <= self.gate._bound(self.gate.max_flow_lpm, ts - old["ts"]):
+            self.log.warning("It is still the same meter (%+d L); nothing changes", step)
+            return True
+        self.meter_since = old["at"]
+        save_json(self.cfg.state_path, self._undecided_state())
+        self.log.warning("Another meter: %.3f m³, was %.3f m³", litres / 1000.0, old["litres"] / 1000.0)
         if self.mqttc.device is not None:
             self.mqttc.device.meter_since = self.meter_since
             self.mqttc.discovery()
+        return False
 
     def _make_relocator(self):
         path = os.path.expanduser(self.cfg.align.reference_path)
@@ -861,12 +888,14 @@ class DigitalService:
                                        phase=self.phase, corpus=self.corpus, stats=self.stats,
                                        health=self.health, layout=self.layout, clock=self.clock, wall=self.wall,
                                        sleep=self.sleep)
-            dec = handle_digital_result(self.cfg, self.mqttc, self.gate, self.stale, result, self.log,
-                                        now=self.wall(), corpus=self.corpus,
-                                        meter_since=self.meter_since)
+            dec = None
+            if self._meter_decided(result):
+                dec = handle_digital_result(self.cfg, self.mqttc, self.gate, self.stale, result, self.log,
+                                            now=self.wall(), corpus=self.corpus,
+                                            meter_since=self.meter_since)
             if dec is not None and dec.accepted:
                 for name, on in self.leak.reading(dec.litres, self.gate.last_ts,
-                                                  corrected=dec.kind in ("baseline", "rebaseline"),
+                                                  corrected=dec.corrected,
                                                   burst=self.gate.burst_lpm is not None).items():
                     self.log.log(logging.WARNING if on else logging.INFO, "Leak rule %s -> %s (%s)",
                                  name, "ON" if on else "off", self.leak.as_json())
@@ -879,6 +908,12 @@ class DigitalService:
             self.errors += 1
             self.log.exception("Cycle failed (%d in a row)", self.errors)
             self.mqttc.set_available(not self.stale.is_stale(self.wall()))
+            self.outcomes.append((False, False))
+            self.failing += 1
+            try:
+                self.publish_diagnostics({"reason": "error"})
+            except Exception:
+                self.log.exception("Diagnostics failed too")
             if self.errors >= self.MAX_ERRORS:
                 self.log.error("Giving up after %d failed cycles; launchd restarts the service",
                                self.errors)

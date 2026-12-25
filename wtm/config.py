@@ -610,7 +610,8 @@ def _validate_raw(raw):
     q = sec("processing", "quiet_hours")
     bu = sec("processing", "by_use")
     c.boolean("processing.by_use.enabled", bu.get("enabled"))
-    c.num("processing.by_use.idle_interval_sec", bu.get("idle_interval_sec"), lo=1)
+    # Slower than 2 min, the leak rules would no longer see every pause (MAX_GAP_SEC).
+    c.num("processing.by_use.idle_interval_sec", bu.get("idle_interval_sec"), lo=1, hi=120)
     c.num("processing.by_use.active_for_sec", bu.get("active_for_sec"), lo=0)
     c.boolean("processing.quiet_hours.enabled", q.get("enabled"))
     c.num("processing.quiet_hours.interval_sec", q.get("interval_sec"), lo=0, lo_open=True)

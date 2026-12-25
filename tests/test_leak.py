@@ -84,6 +84,50 @@ def test_correction_is_not_water():
     assert not w.reading(1500, 20.0, corrected=True) and w.litres_in(3600) == 0
 
 
+@pytest.mark.parametrize("lpm", [14, 17, 19])
+@pytest.mark.parametrize("failed", [0, 1, 2])
+def test_strong_normal_flow_is_no_burst(lpm, failed):
+    # From an idle house: the first litres cover a whole 60 s, and failed cycles
+    # leave longer steps. The speed is what counts.
+    w = LeakWatch()
+    for t in range(0, 601, 60):
+        w.reading(1000, t)
+    fired, t = [], 600.0
+    for i in range(30):
+        t += 60 * failed if i == 2 and failed else 20
+        fired += [k for k, on in w.reading(1000 + int(lpm * (t - 600) / 60), t).items() if on]
+    assert "burst" not in fired
+
+
+@pytest.mark.parametrize("step", [60, 500])
+def test_one_jump_is_no_burst(step):
+    w = LeakWatch()
+    for t in range(0, 400, 20):
+        w.reading(1000, t)
+    for t in range(400, 800, 20):
+        assert "burst" not in w.reading(1000 + step, t)
+
+
+def test_litres_of_a_corrected_misread_are_taken_back():
+    w = LeakWatch()
+    for t, litres in ((0, 1000), (20, 1002), (40, 1062)):
+        w.reading(litres, t)
+    assert (w.litres_in(900), w.steps_in(900)) == (62, 2)
+    w.reading(1002, 400, corrected=True)
+    assert (w.litres_in(900), w.steps_in(900)) == (2, 1)
+    assert w.as_dict()["steps_60min"] == 1
+
+
+def test_burst_state_and_speed_survive_a_restart(tmp_path):
+    p = str(tmp_path / "leak.json")
+    w = LeakWatch(p)
+    fired, t, litres = _run(w, 0.06, 45)
+    assert w.active["burst"] and "burst" in fired
+    again = LeakWatch(p)
+    assert again.active["burst"]
+    assert "burst" not in again.reading(int(litres + 15), t + 20)      # goes on, no news
+
+
 def test_alarm_ends_with_the_pause():
     w = LeakWatch()
     _, t, litres = _run(w, 1, 8)

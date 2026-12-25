@@ -99,6 +99,7 @@ class Relocator:
     SIGHTING_SEC = 150.0        # an unfinished proof ends when nothing follows
     RIGHT_PLACE_PX = 2.0        # everyday alignment and search agree; the readers' own reach
     RIGHT_PLACE_PAUSE = 3600.0
+    REQUEST_SEC = 180.0         # a search somebody asked for goes on although digits are readable
     ELSEWHERE_PX = 15.0         # further than this from the reference is another view
     BLANKS = 4                  # digits the geometric reader misses when the boxes are off
     KEEP = 5
@@ -120,6 +121,7 @@ class Relocator:
         self.bad_since = None       # unreadable, or readable with the boxes off
         self.unread_since = None    # no reading at all
         self.sighted = None
+        self.requested = None       # when somebody asked for a search
         self.paused_at = None       # place whose digits a new position can't make readable
         self.started = None
         self.attempts = 0
@@ -227,7 +229,7 @@ class Relocator:
     def _start_over(self):
         self.fails, self.bad_since, self.started = 0, None, None
         self.attempts, self.next_try = 0, 0.0
-        self.judge.seen, self.paused_at = [], None
+        self.judge.seen, self.paused_at, self.requested = [], None, None
 
     def _calm(self, accepted=True):
         self._start_over()
@@ -237,12 +239,13 @@ class Relocator:
             self._set("tracking")
 
     def _triggered(self, now):
-        return (self.active or self.fails >= self.ALIGN_FAILS
+        return (self.active or self.requested is not None or self.fails >= self.ALIGN_FAILS
                 or (self.bad_since is not None and now - self.bad_since >= self.UNREAD_SEC))
 
     def request(self):
         """Search now, whatever the readings say (button in Home Assistant)."""
-        self.started = self.started or self.clock()
+        self.requested = self.clock()
+        self.started = self.started or self.requested
         self.next_try = 0.0
         self._set("searching", "asked for")
 
@@ -266,7 +269,7 @@ class Relocator:
             if not off:                         # the place is right
                 self.place = result.get("H")
                 self._note_shift()
-                if not (self.state == "searching" and self.detail == "asked for"):
+                if self.requested is None or now - self.requested > self.REQUEST_SEC:
                     if self.active and self.news is None:
                         self.log.warning("The display is readable again without a new position")
                     accepted = decision is None or decision.accepted
@@ -321,7 +324,7 @@ class Relocator:
         here = result.get("H") if result.get("aligned_ok") else None
         if here is not None and pose_distance(pose.H, here, self.layout) <= self.RIGHT_PLACE_PX:
             # Everyday alignment had it right, so a new position can't help.
-            self.judge.seen = []
+            self.judge.seen, self.requested = [], None
             self._back_off(now, "the display is in its place, but its digits can't be read",
                            self.RIGHT_PLACE_PAUSE)
             self.paused_at = here

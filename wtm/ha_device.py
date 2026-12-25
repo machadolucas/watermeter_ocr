@@ -18,7 +18,7 @@ from .util import read_json, save_json
 REPO_URL = "https://github.com/machadolucas/watermeter_ocr"
 DEVICE_ID = "water_cam_mac"
 STATUS = ["ok", "parse_failed", "wrong_view", "align_failed", "dark_frame", "no_frame", "unstable",
-          "candidate", "backward", "too_fast", "unresolved", "doubtful", "validate_failed", "paused", "starting"]
+          "candidate", "backward", "too_fast", "unresolved", "doubtful", "validate_failed", "error", "paused", "starting"]
 ALIGNMENT = ["tracking", "searching", "checking", "moved", "lost", "off"]
 MIGRATE = json.dumps({"migrate_discovery": True})
 
@@ -33,6 +33,7 @@ class HaDevice:
         self.features = set(features)       # flow, margin, alignment, overlay
         self.meter_since = meter_since      # set only by "New meter installed"
         self._timer = timer
+        self._handed_over = False       # in this process
         self.base = cfg.mqtt_main_topic
         self.topic = f"{cfg.ha_discovery_prefix}/device/{DEVICE_ID}/config"
 
@@ -71,12 +72,16 @@ class HaDevice:
                 "platform": "sensor", "name": "Water last 15 min", "unique_id": "water_15min_macocr",
                 "default_entity_id": "sensor.water_meter_last_15_min", "state_topic": f"{base}/leak",
                 "value_template": "{{ value_json.litres_15min }}", "unit_of_measurement": "L",
+                "json_attributes_topic": f"{base}/leak",
+                "json_attributes_template": "{{ {'steps': value_json.steps_15min} | tojson }}",
                 "state_class": "measurement", "icon": "mdi:water-outline",
                 "availability": [service, fresh], "availability_mode": "all"},
             "water_60min": {
                 "platform": "sensor", "name": "Water last hour", "unique_id": "water_60min_macocr",
                 "default_entity_id": "sensor.water_meter_last_hour", "state_topic": f"{base}/leak",
                 "value_template": "{{ value_json.litres_60min }}", "unit_of_measurement": "L",
+                "json_attributes_topic": f"{base}/leak",
+                "json_attributes_template": "{{ {'steps': value_json.steps_60min} | tojson }}",
                 "state_class": "measurement", "icon": "mdi:water-outline",
                 "availability": [service, fresh], "availability_mode": "all"},
             "last_reading": {
@@ -197,12 +202,20 @@ class HaDevice:
         t.start()
 
     def announce(self):
-        """Tell HA about the device. Runs on every (re)connect and HA start."""
+        """Tell HA about the device. Runs on every (re)connect and HA start.
+
+        The hand-over runs once per process, not once ever: an older release
+        that ran in between, or a broker that went away in the middle, leaves
+        old configs behind. For entities HA already has from the device it
+        changes nothing.
+        """
         send = self.mqttc.publish
         body = json.dumps(self.payload(), ensure_ascii=False)
-        if self.told() == "device":
+        if self._handed_over:
             send(self.topic, body, retain=True, qos=1)
             return
+        if self.told() == "device":
+            send(self.topic, body, retain=True, qos=1)      # HA needn't wait for it
         kept, dropped = self._old_topics()
         self.log.warning("Handing %d entities over to device discovery", len(kept))
         for t in kept:
@@ -215,8 +228,11 @@ class HaDevice:
             self._later(7.0, third)
 
         def third():
+            if not self.mqttc.connected:
+                return                              # again at the next connect
             for t in kept:
                 send(t, "", retain=True, qos=1)     # clears the broker, not the entities
+            self._handed_over = True
             self._remember("device")
             self.log.info("Device discovery is in place")
         self._later(3.0, second)
@@ -233,6 +249,8 @@ class HaDevice:
             self._later(7.0, third)
 
         def third():
+            if not self.mqttc.connected:
+                return
             self.mqttc.publish(self.topic, "", retain=True, qos=1)
             self._remember("components")
         self._later(3.0, second)
@@ -242,6 +260,6 @@ class HaDevice:
         """HA restarted: send discovery and states again after a short random
         delay, so all publishers don't answer at once."""
         def again():
-            self.announce()
+            self.mqttc.discovery()      # the configured mode decides, also after a hand-back
             self.mqttc.resend()
         self._later(random.uniform(1.0, 5.0), again)

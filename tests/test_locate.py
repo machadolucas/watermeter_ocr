@@ -453,6 +453,22 @@ def test_back_before_a_reading_confirmed_the_new_place_is_no_news(tmp_path):
     assert "moved" not in [s for s, _ in r.heard] and not r.aligner.elsewhere
 
 
+def test_a_search_somebody_asked_for_ends_although_digits_are_readable(tmp_path):
+    H = np.array([[1, 0, 5.0], [0, 1, 0], [0, 0, 1]])
+    r = _relocator(tmp_path, lambda: _pose(69954, H))
+    r.cycle("ok")
+    r.request()
+    for _ in range(6):
+        r.cycle("ok")
+    assert r.aligner.pose is not None and r.requested is None and not r.active
+    r = _relocator(tmp_path, lambda: None)          # and one that finds nothing stops
+    r.cycle("ok")
+    r.request()
+    for _ in range(30):
+        r.cycle("ok")
+    assert 3 <= r.locator.calls <= 10 and r.heard[-1][0] == "tracking"
+
+
 def test_total_the_gate_refuses_is_no_proof_of_the_place(tmp_path):
     r = _relocator(tmp_path, lambda: None)
     for _ in range(50):

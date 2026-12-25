@@ -87,8 +87,13 @@ class MqttClient:
             if msg.retain or len(text) > 20:
                 self.log.warning("Ignored a retained or odd command on %s", msg.topic)
                 return
+            name = msg.topic.rsplit("/", 1)[-1]
+            # Clearing a retained command arrives as a live, empty message.
+            if text not in (("ON", "OFF") if name == "pause" else ("PRESS",)):
+                self.log.warning("Ignored %r on %s", text, msg.topic)
+                return
             try:
-                self.commands.put_nowait((msg.topic.rsplit("/", 1)[-1], text))
+                self.commands.put_nowait((name, text))
             except queue.Full:
                 self.log.warning("Too many commands waiting; dropped %s", msg.topic)
 

@@ -20,7 +20,7 @@ import requests
 from .align import Aligner
 from .config import ConfigError, load_config, runtime_config_problems
 from .digital import DigitalService
-from .gate import StaleTracker
+from .gate import StaleTracker, to_litres
 from .glyphs import Layout
 from .ha_device import HaDevice
 from .locate import Locator
@@ -59,10 +59,21 @@ def reset_state(cfg, new_total, log=None):
         "meter_type": cfg.meter_type,
         "dial_histories": {},
     }
+    old = load_state(cfg.state_path, log or logging.getLogger("watermeter"))
+    if old.get("meter_since"):
+        new_state["meter_since"] = old["meter_since"]
     if new_total is None:
-        # Tells HA (last_reset) that the new meter's reading isn't new use on top.
-        new_state["meter_since"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        if old.get("swap"):
+            new_state["swap"] = old["swap"]
+        elif old["total"] is not None:
+            # The first agreeing readings tell whether it is another meter
+            # (DigitalService._meter_decided).
+            new_state["swap"] = {"litres": to_litres(old["total"]), "ts": old["ts"],
+                                 "at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
     backup_path = replace_state(cfg.state_path, new_state)
+    leak = os.path.join(os.path.dirname(cfg.state_path) or ".", "leak.json")
+    if os.path.exists(leak):
+        os.unlink(leak)         # the step to the new total isn't water
 
     msg = (
         f"Reset state.json: total={new_total} at ts={new_state['ts']}. "
