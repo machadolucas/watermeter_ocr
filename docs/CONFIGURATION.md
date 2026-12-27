@@ -1,6 +1,6 @@
 # Configuration Reference
 
-End-to-end guide to configuring `watermeter_ocr`, including the meter-swap procedure, the interactive calibration tool, and the `--reset-total` flag. Complements the architecture notes in [AGENTS.md](../AGENTS.md) and the user-facing intro in [README.md](../README.md).
+End-to-end guide to configuring `watermeter_ocr`, including the meter-swap procedure, the interactive calibration tool, and the `--reset-total` flag. Complements the [pipeline notes](PIPELINES.md) and [contributor guide](../AGENTS.md) and the user-facing intro in [README.md](../README.md).
 
 ## Meter types
 
@@ -19,22 +19,11 @@ The deployed service is the standalone binary `~/watermeter/bin/watermeter`, whi
 
 The commands in this document have comments behind them. In zsh, the default shell on macOS, run `setopt interactivecomments` once before you paste them; otherwise the comment is passed on as arguments.
 
-Three supported ways to run:
-
-```bash
-# Option A — point at the deployed venv (recommended; deps are already installed)
-~/watermeter/venv/bin/python3 calibrate.py
-~/watermeter/venv/bin/python3 watermeter.py --config ~/watermeter/config.yaml   # stop the service first: a second copy waits 25 s and exits 75
-
-# Option B — activate the deployed venv, then run plainly
-source ~/watermeter/venv/bin/activate
-python3 calibrate.py
-
-# Option C — fresh local dev venv from the repo (for running pytest, reading code locally)
-python3 -m venv .venv && source .venv/bin/activate
-pip install -r requirements.txt -r requirements-dev.txt
-pytest -q
-```
+For development and tests, follow the [isolated locked setup](../AGENTS.md#work-offline-first).
+It uses the Python version and dependency hashes exercised in CI.
+For deliberate calibration or service work, use the [operator commands](DEVELOPMENT.md#operator-commands).
+They target the installed environment and can write state. Stop the LaunchAgent
+before starting a second foreground reader.
 
 `install.sh` deletes `~/watermeter/venv/` and rebuilds it from the locked requirements on every run, so don't install anything of your own into it.
 
